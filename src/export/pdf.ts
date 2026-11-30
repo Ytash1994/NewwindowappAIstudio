@@ -4,7 +4,6 @@ import arRegSrc from "../assets/fonts/NotoSansArabic-Regular.ttf?inline";
 import arBoldSrc from "../assets/fonts/NotoSansArabic-Bold.ttf?inline";
 import symRegSrc from "../assets/fonts/DejaVuSans.ttf?inline";
 import symBoldSrc from "../assets/fonts/DejaVuSans-Bold.ttf?inline";
-import { SIG_NAME, SIG_PHONE } from "../engine/calc";
 import type { AreaTotalItem, ExportStructUnit } from "../types";
 
 export interface PdfExportInfo {
@@ -21,6 +20,8 @@ export interface PdfExportInfo {
   dup?: [string, string, string, string][];
   dupOther?: number;
   areaTotals?: AreaTotalItem[];
+  ownerName?: string;
+  ownerPhone?: string;
 }
 
 interface FontBundle {
@@ -479,16 +480,44 @@ export async function buildPdf(
       drawTextVisual(page, notesLine, W - M, TY - 11, "right", fReg, 9.5, MUTED, H);
     }
 
-    // Footer divider and fixed signature
+    // Footer divider and registered workshop owner signature
     page.drawLine({
       start: { x: M, y: H - FOOTER_Y },
       end: { x: W - M, y: H - FOOTER_Y },
       thickness: 1,
       color: hexToRgb("#d1d5db"),
     });
-    drawTextVisual(page, SIG_NAME, W - M, H - 15, "right", fBold, 12, GOLD_SIG, H);
+    const footerName = (info.ownerName || "").trim();
+    const footerPhone = (info.ownerPhone || "").trim();
+    const maxFooterSideW = W / 2 - M - 55;
+    if (footerName) {
+      drawTextVisual(
+        page,
+        truncateText(footerName, maxFooterSideW, fBold, 12),
+        W - M,
+        H - 15,
+        "right",
+        fBold,
+        12,
+        GOLD_SIG,
+        H
+      );
+    }
     drawTextVisual(page, info.date, W / 2, H - 15, "center", fReg, 9.5, MUTED, H, false);
-    drawTextVisual(page, SIG_PHONE, M, H - 15, "left", fBold, 12, GOLD_SIG, H, false);
+    if (footerPhone) {
+      drawTextVisual(
+        page,
+        truncateText(footerPhone, maxFooterSideW, fBold, 12),
+        M,
+        H - 15,
+        "left",
+        fBold,
+        12,
+        GOLD_SIG,
+        H,
+        false
+      );
+    }
 
     void pageNum;
     void totalPagesPlaceholder;

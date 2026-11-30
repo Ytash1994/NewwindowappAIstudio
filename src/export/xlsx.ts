@@ -1,4 +1,3 @@
-import { SIG_NAME, SIG_PHONE } from "../engine/calc";
 import type { AreaTotalItem, ExportStructUnit } from "../types";
 
 export interface XlsxSettingsField {
@@ -25,6 +24,8 @@ export interface XlsxExportInfo {
   areaTotals?: AreaTotalItem[];
   areaUnitLabel?: string;
   settings?: XlsxSettingsConfig;
+  ownerName?: string;
+  ownerPhone?: string;
 }
 
 function hslHex(h: number, s: number, l: number): string {
@@ -422,8 +423,11 @@ export function buildXlsx(info: XlsxExportInfo): Blob {
     }
   }
 
-  const FR = nextRow;
-  {
+  const footerName = (info.ownerName || "").trim();
+  const footerPhone = (info.ownerPhone || "").trim();
+  const hasFooter = Boolean(footerName || footerPhone);
+  const FR = hasFooter ? nextRow : Math.max(1, nextRow - 1);
+  if (hasFooter) {
     const fs1 = st({
       b: 1,
       sz: 12,
@@ -444,8 +448,8 @@ export function buildXlsx(info: XlsxExportInfo): Blob {
     });
     const a = Math.max(0, Math.ceil(ncols / 2) - 1);
     for (let col = 0; col < ncols; col++) {
-      if (col === 0) put(FR, col, SIG_NAME, fs1);
-      else if (col === a + 1) put(FR, col, `\u2066${SIG_PHONE}\u2069`, fs2);
+      if (col === 0) put(FR, col, footerName, fs1);
+      else if (col === a + 1) put(FR, col, footerPhone ? `\u2066${footerPhone}\u2069` : "", fs2);
       else put(FR, col, "", col <= a ? fs1 : fs2);
     }
     if (a >= 1) merges.push(`A${FR}:${colName(a)}${FR}`);
@@ -454,7 +458,20 @@ export function buildXlsx(info: XlsxExportInfo): Blob {
 
   let sd = "";
   for (let r = 1; r <= FR; r++) {
-    const ht = r === 1 ? 28 : r === 2 ? 20 : r === 3 ? 26 : r === 4 ? 32 : r === FR ? 26 : dupN && r >= DS && r < FR ? 24 : 20;
+    const ht =
+      r === 1
+        ? 28
+        : r === 2
+          ? 20
+          : r === 3
+            ? 26
+            : r === 4
+              ? 32
+              : hasFooter && r === FR
+                ? 26
+                : dupN && r >= DS && r <= FR
+                  ? 24
+                  : 20;
     sd += `<row r="${r}" ht="${ht}" customHeight="1">${(R[r] || []).join("")}</row>`;
   }
 

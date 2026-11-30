@@ -23,6 +23,7 @@ import {
   MessageSquare,
   Moon,
   Palette,
+  PlayCircle,
   Plus,
   RotateCcw,
   Ruler,
@@ -95,6 +96,7 @@ import {
 } from "./saas/storage";
 import appIconUrl from "./assets/app-icon.png";
 import Splash from "./components/Splash";
+import { TutorialVideoModal } from "./components/TutorialVideoModal";
 import {
   AR_DIGITS,
   BASE_REL,
@@ -468,6 +470,7 @@ export default function App() {
   const [adminExpiringCount, setAdminExpiringCount] = useState(0);
   const [subModalOpen, setSubModalOpen] = useState(false);
   const [adminPanelOpen, setAdminPanelOpen] = useState(false);
+  const [tutorialVideoOpen, setTutorialVideoOpen] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const [emailVerifiedFlag, setEmailVerifiedFlag] = useState(false);
@@ -2936,6 +2939,8 @@ export default function App() {
         struct: res.xstruct,
         table: res.xtable,
         settings: buildSettingsExportInfo(ds),
+        ownerName: (tenant?.workshopName || tenant?.displayName || authUser?.displayName || "").trim(),
+        ownerPhone: (tenant?.phone || "").trim(),
       });
       await saveBlob(
         blob,
@@ -3159,6 +3164,8 @@ export default function App() {
         dup: res.dupRows,
         dupOther: res.dupOther,
         areaTotals: res.areaTotals,
+        ownerName: (tenant?.workshopName || tenant?.displayName || authUser?.displayName || "").trim(),
+        ownerPhone: (tenant?.phone || "").trim(),
       });
       await saveBlob(blob, `${fnBase()}.pdf`, "application/pdf", mode);
     } catch {
@@ -4157,6 +4164,15 @@ export default function App() {
                 }}
               >
                 <Palette className="ico" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="thm"
+                title="فيديو الشرح"
+                aria-label="مشاهدة فيديو الشرح"
+                onClick={() => setTutorialVideoOpen(true)}
+              >
+                <PlayCircle className="ico" aria-hidden="true" />
               </button>
               <button
                 type="button"
@@ -7233,24 +7249,47 @@ export default function App() {
             <p className="wn">
               من «تخصيص» يمكنك إظهار خانات <b>المساحة</b> أو تعديل الترتيب، ومن «متقدمة» تعديل العلاقات وإضافة خانات مخصصة.
             </p>
-            <button
-              type="button"
-              className="btn p"
-              onClick={() => {
-                setWelOpen(false);
-                try {
-                  localStorage.setItem(WELCOME_KEY, "1");
-                } catch {
-                  // ignore
-                }
-              }}
-            >
-              ابدأ ✓
-            </button>
-            <p className="wh">تجد هذا الشرح دائماً من زر «؟» أعلى الصفحة.</p>
+            <div className="flex flex-col gap-2 mt-3">
+              <button
+                type="button"
+                className="btn g full"
+                onClick={() => {
+                  setWelOpen(false);
+                  setTutorialVideoOpen(true);
+                  try {
+                    localStorage.setItem(WELCOME_KEY, "1");
+                  } catch {
+                    // ignore
+                  }
+                }}
+              >
+                <PlayCircle className="ico-sm" aria-hidden="true" />
+                <span>شاهد فيديو الشرح السريع (دقيقة واحدة)</span>
+              </button>
+              <button
+                type="button"
+                className="btn p full"
+                onClick={() => {
+                  setWelOpen(false);
+                  try {
+                    localStorage.setItem(WELCOME_KEY, "1");
+                  } catch {
+                    // ignore
+                  }
+                }}
+              >
+                ابدأ ✓
+              </button>
+            </div>
+            <p className="wh">تجد هذا الشرح وفيديو الجولة دائماً من الأعلى.</p>
           </div>
         </div>
       )}
+
+      <TutorialVideoModal
+        open={tutorialVideoOpen}
+        onClose={() => setTutorialVideoOpen(false)}
+      />
 
       {/* نافذة تأكيد عام (بديل مخصص لـ confirm) */}
       {confirmDlg && (

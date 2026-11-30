@@ -8,10 +8,12 @@ import {
   LogIn,
   Mail,
   MessageCircle,
+  PlayCircle,
   ShieldCheck,
   UserPlus,
 } from "lucide-react";
 import appIconUrl from "../assets/app-icon.png";
+import { TutorialVideoModal } from "../components/TutorialVideoModal";
 import { DEFAULT_PLANS, DEFAULT_WHATSAPP_PHONE, normalizeJordanWhatsApp } from "./types";
 import type { PlatformConfig, SubscriptionPlan } from "./types";
 
@@ -58,6 +60,7 @@ export function AuthGateScreen({
   const [localError, setLocalError] = useState("");
   const [resetSentMsg, setResetSentMsg] = useState("");
   const [resendCooldown, setResendCooldown] = useState(0);
+  const [videoOpen, setVideoOpen] = useState(false);
 
   React.useEffect(() => {
     if (resendCooldown <= 0) return;
@@ -180,6 +183,15 @@ export function AuthGateScreen({
             </small>
           </div>
         </div>
+
+        <button
+          type="button"
+          className="btn g full mb-3"
+          onClick={() => setVideoOpen(true)}
+        >
+          <PlayCircle className="ico-sm" aria-hidden="true" />
+          <span>شاهد فيديو الشرح — جولة سريعة في التطبيق (دقيقة واحدة)</span>
+        </button>
 
         {/* تبويبات تسجيل الدخول / إنشاء حساب */}
         <div className="saas-auth-tabs" role="tablist" aria-label="طريقة الدخول">
@@ -402,6 +414,8 @@ export function AuthGateScreen({
           </a>
         </div>
       </div>
+
+      <TutorialVideoModal open={videoOpen} onClose={() => setVideoOpen(false)} />
     </div>
   );
 }
