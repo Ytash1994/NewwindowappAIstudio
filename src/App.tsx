@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  ChevronDown,
   ClipboardCopy,
   ClipboardList,
   Copy,
@@ -95,6 +96,7 @@ import {
   saveScopedProjects,
 } from "./saas/storage";
 import appIconUrl from "./assets/app-icon.png";
+import { OfflineIndicator, PWAInstallButton } from "./components/PWAInstallButton";
 import Splash from "./components/Splash";
 import { TutorialVideoModal } from "./components/TutorialVideoModal";
 import {
@@ -489,6 +491,10 @@ export default function App() {
   const [projects, setProjects] = useState<SavedProject[]>([]);
   const loadedStorageUidRef = useRef<string | null>(null);
   const [pjName, setPjName] = useState<string>("");
+  const [specColor, setSpecColor] = useState<string>("");
+  const [specGlass, setSpecGlass] = useState<string>("");
+  const [specNotes, setSpecNotes] = useState<string>("");
+  const [specPricePerSqm, setSpecPricePerSqm] = useState<string>("");
   const [newProjName, setNewProjName] = useState<string>("");
   const [editingProjId, setEditingProjId] = useState<string | null>(null);
   const [editingProjName, setEditingProjName] = useState<string>("");
@@ -524,6 +530,7 @@ export default function App() {
   // UI Popups, Modals & Banners
   const [welOpen, setWelOpen] = useState(false);
   const [saveOpen, setSaveOpen] = useState(false);
+  const [specsOpen, setSpecsOpen] = useState(false);
   const [altOpen, setAltOpen] = useState(false);
   const [altTextOpen, setAltTextOpen] = useState(false);
   const [copyByNumOpen, setCopyByNumOpen] = useState(false);
@@ -625,6 +632,26 @@ export default function App() {
   const cat: RuntimeCatalog = useMemo(() => createRuntimeCatalog(state), [state]);
   const res = useMemo(() => buildResults(state, negHighlightedRows), [state, negHighlightedRows]);
 
+  const totalOpeningSqM = useMemo(() => {
+    const unitToM = state.unit === "m" ? 1 : state.unit === "cm" ? 0.01 : 0.001;
+    let sum = 0;
+    for (const w of res.data) {
+      if (typeof w.L === "number" && typeof w.W === "number" && w.L > 0 && w.W > 0) {
+        sum += w.L * unitToM * (w.W * unitToM) * Math.max(1, w.q || 1);
+      }
+    }
+    return sum;
+  }, [res.data, state.unit]);
+
+  const estimatedQuoteJod = useMemo(() => {
+    const price = Number(String(specPricePerSqm || "").replace(/[^\d.]/g, ""));
+    if (!Number.isFinite(price) || price <= 0 || totalOpeningSqM <= 0) return null;
+    return {
+      pricePerSqm: price,
+      totalJod: totalOpeningSqM * price,
+    };
+  }, [specPricePerSqm, totalOpeningSqM]);
+
   const serverNowMs = nowTick + serverOffsetMs;
 
   const isAdminUser = useMemo(
@@ -681,6 +708,10 @@ export default function App() {
         setState(createDefaultState());
         setProjects([]);
         setPjName("");
+        setSpecColor("");
+        setSpecGlass("");
+        setSpecNotes("");
+        setSpecPricePerSqm("");
         setNewProjName("");
       }
     });
@@ -2875,6 +2906,14 @@ export default function App() {
 
   const exportNotes = () => {
     const n: string[] = [];
+    if (specColor.trim()) n.push(`اللون: ${specColor.trim()}`);
+    if (specGlass.trim()) n.push(`الزجاج: ${specGlass.trim()}`);
+    if (specNotes.trim()) n.push(`ملاحظة: ${specNotes.trim()}`);
+    if (estimatedQuoteJod) {
+      n.push(
+        `التسعير التقديري: ${estimatedQuoteJod.totalJod.toFixed(2)} د.أ (${totalOpeningSqM.toFixed(2)} م² × ${estimatedQuoteJod.pricePerSqm} د.أ)`
+      );
+    }
     if (res.adj) {
       n.push(`التعديلات: ${res.adj}${res.cascade ? " (تنتقل للخانات المشتقة)" : " (على الخانة نفسها فقط)"}`);
     }
@@ -4135,12 +4174,12 @@ export default function App() {
             <div className="top-title">
               <h1>
                 <img src={appIconUrl} alt="" className="app-logo" />
-                <span>حاسبة القياسات</span>
+                <span>شُبَّاكِي</span>
               </h1>
-              <p>أدخل قياسات الشبابيك واحصل على جدول القصّ جاهزاً</p>
             </div>
 
             <div className="top-acts">
+              <PWAInstallButton variant="icon" />
               <button
                 type="button"
                 className={`thm fs${fontOpen ? " on" : ""}`}
@@ -4204,6 +4243,8 @@ export default function App() {
               </button>
             </div>
           </div>
+
+          <p className="top-sub">حاسبة قياسات الشبابيك — أدخل المقاسات واحصل على جدول القصّ جاهزاً</p>
 
           {/* شريط الحساب والاشتراك والإدارة */}
           {tenant && (
@@ -5818,7 +5859,7 @@ export default function App() {
                       platformConfig.whatsappPhone || DEFAULT_WHATSAPP_PHONE,
                       `السلام عليكم، متبقي أقل من يومين (${tenantAccess.remainingLabel}) على انتهاء ${
                         tenantAccess.state === "trialing" ? "فترتي التجريبية" : "اشتراكي"
-                      } في حاسبة القياسات وأرغب بـ${
+                      } في تطبيق شُبَّاكِي وأرغب بـ${
                         tenantAccess.state === "trialing" ? "التفعيل" : "التجديد"
                       } عبر كليك.\n• الورشة: ${tenant.workshopName || tenant.displayName}\n• البريد: ${tenant.email}`
                     )}
@@ -6600,6 +6641,91 @@ export default function App() {
           <div className="svinfo">
             تلقائياً في الترويسة: {res.type} · <bdi dir="ltr">{dstr()}</bdi> · {res.data.length} شباك
             {res.hasQ ? ` (${res.qtotal} قطعة)` : ""}
+            {totalOpeningSqM > 0 ? ` · المساحة الكلية: ${totalOpeningSqM.toFixed(2)} م²` : ""}
+          </div>
+
+          <div className="sv-specs-wrap">
+            <button
+              type="button"
+              className={`sv-specs-toggle${specsOpen ? " open" : ""}`}
+              aria-expanded={specsOpen}
+              onClick={() => setSpecsOpen((v) => !v)}
+            >
+              <span className="sv-specs-toggle-main">
+                <SlidersHorizontal className="ico-xs" aria-hidden="true" />
+                <span>تفاصيل التنفيذ والتسعير السريع</span>
+              </span>
+              <span className="sv-specs-toggle-meta">
+                <span>
+                  {estimatedQuoteJod
+                    ? `${estimatedQuoteJod.totalJod.toFixed(2)} د.أ`
+                    : specColor.trim() || specGlass.trim() || specNotes.trim()
+                      ? "✓ مُضافة"
+                      : "اختياري"}
+                </span>
+                <ChevronDown className="ico-xs sv-specs-chev" aria-hidden="true" />
+              </span>
+            </button>
+
+            {specsOpen && (
+              <div className="sv-specs-panel">
+                <div className="sv-specs-grid">
+                  <label className="svl">
+                    <span>لون الألمنيوم</span>
+                    <input
+                      maxLength={40}
+                      placeholder="أبيض / شامبين / أسود"
+                      value={specColor}
+                      onChange={(e) => setSpecColor(e.target.value)}
+                    />
+                  </label>
+                  <label className="svl">
+                    <span>نوع الزجاج</span>
+                    <input
+                      maxLength={40}
+                      placeholder="دبل 24 مم عاكس"
+                      value={specGlass}
+                      onChange={(e) => setSpecGlass(e.target.value)}
+                    />
+                  </label>
+                </div>
+                <div className="sv-specs-grid">
+                  <label className="svl">
+                    <span>سعر المتر المربع (د.أ)</span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      dir="ltr"
+                      maxLength={12}
+                      placeholder="مثال: 75"
+                      value={specPricePerSqm}
+                      onChange={(e) => setSpecPricePerSqm(e.target.value)}
+                    />
+                  </label>
+                  <label className="svl">
+                    <span>ملاحظة تنفيذ / تركيب</span>
+                    <input
+                      maxLength={80}
+                      placeholder="مثال: الطابق الثاني + منخل"
+                      value={specNotes}
+                      onChange={(e) => setSpecNotes(e.target.value)}
+                    />
+                  </label>
+                </div>
+                {totalOpeningSqM > 0 && (
+                  <div className="sv-specs-summary">
+                    <span>
+                      المساحة الإجمالية: <b>{totalOpeningSqM.toFixed(2)} م²</b>
+                    </span>
+                    {estimatedQuoteJod ? (
+                      <strong>التسعير التقديري: {estimatedQuoteJod.totalJod.toFixed(2)} دينار</strong>
+                    ) : (
+                      <small style={{ opacity: 0.85 }}>أدخل سعر المتر لحساب السعر التقديري</small>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {!canExportFiles && (
@@ -7233,7 +7359,7 @@ export default function App() {
           }}
         >
           <div className="wbox" role="dialog" aria-modal="true" aria-label="دليل الاستخدام" onClick={(e) => e.stopPropagation()}>
-            <h2>أهلاً بك في حاسبة القياسات</h2>
+            <h2>أهلاً بك في شُبَّاكِي</h2>
             <p className="wl">احسب كل مقاسات القصّ للشباك أو الواجهة من الطول والعرض فقط، في ثلاث خطوات:</p>
             <ol>
               <li>
@@ -7290,6 +7416,8 @@ export default function App() {
         open={tutorialVideoOpen}
         onClose={() => setTutorialVideoOpen(false)}
       />
+
+      <OfflineIndicator />
 
       {/* نافذة تأكيد عام (بديل مخصص لـ confirm) */}
       {confirmDlg && (

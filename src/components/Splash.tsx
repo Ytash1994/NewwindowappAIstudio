@@ -342,7 +342,7 @@ export default function Splash({ onDone }: SplashProps) {
         <i className="cr" style={{ top: -3, left: -3 }} />
         <i className="cr" style={{ bottom: -3, right: -3 }} />
         <i className="cr" style={{ bottom: -3, left: -3 }} />
-        <div className="r1">حاسبة القياسات</div>
+        <div className="r1">شُبَّاكِي</div>
         <div className="r2">
           <div className="ln hz" style={{ ["--d" as string]: "3.4s", top: 0 }} />
           <div className="lb">برمجة وتصميم</div>

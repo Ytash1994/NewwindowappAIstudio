@@ -362,7 +362,7 @@ export async function buildPdf(
   const pdfDoc = await PDFDocument.create();
   pdfDoc.registerFontkit(fontkit);
   pdfDoc.setTitle(sanitizeForPdf(info.project || `نتائج ${info.type}`));
-  pdfDoc.setProducer("حاسبة القياسات");
+  pdfDoc.setProducer("شُبَّاكِي — حاسبة القياسات");
 
   const bundle = await getFontBundle(customFontLoader);
   const arReg = await pdfDoc.embedFont(bundle.arReg, { subset: true });
@@ -472,7 +472,7 @@ export async function buildPdf(
     drawTextVisual(page, subStr, W - M - 14, 60, "right", fReg, subSize, hexToRgb("#cbd5e1"), H);
 
     // App brand top-left inside header
-    drawTextVisual(page, "حاسبة القياسات", M + 14, 36, "left", fBold, 14, hexToRgb("#93c5fd"), H);
+    drawTextVisual(page, "شُبَّاكِي", M + 14, 36, "left", fBold, 16, hexToRgb("#93c5fd"), H);
 
     // Notes line above table
     if (info.notes.length) {

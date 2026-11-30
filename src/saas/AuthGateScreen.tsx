@@ -13,6 +13,7 @@ import {
   UserPlus,
 } from "lucide-react";
 import appIconUrl from "../assets/app-icon.png";
+import { PWAInstallButton } from "../components/PWAInstallButton";
 import { TutorialVideoModal } from "../components/TutorialVideoModal";
 import { DEFAULT_PLANS, DEFAULT_WHATSAPP_PHONE, normalizeJordanWhatsApp } from "./types";
 import type { PlatformConfig, SubscriptionPlan } from "./types";
@@ -165,10 +166,10 @@ export function AuthGateScreen({
     <div className="saas-gate-wrap" dir="rtl">
       <div className="saas-gate-card">
         <div className="saas-gate-brand">
-          <img src={appIconUrl} alt="حاسبة القياسات" className="saas-gate-logo" />
+          <img src={appIconUrl} alt="شُبَّاكِي" className="saas-gate-logo" />
           <div>
-            <h1>حاسبة قياسات الشبابيك</h1>
-            <p>منصة سحابية متكاملة لورش الألمنيوم والشبابيك</p>
+            <h1>شُبَّاكِي</h1>
+            <p>حاسبة قياسات الشبابيك — منصة سحابية متكاملة لورش الألمنيوم</p>
           </div>
         </div>
 
@@ -192,6 +193,8 @@ export function AuthGateScreen({
           <PlayCircle className="ico-sm" aria-hidden="true" />
           <span>شاهد فيديو الشرح — جولة سريعة في التطبيق (دقيقة واحدة)</span>
         </button>
+
+        <PWAInstallButton variant="full" />
 
         {/* تبويبات تسجيل الدخول / إنشاء حساب */}
         <div className="saas-auth-tabs" role="tablist" aria-label="طريقة الدخول">

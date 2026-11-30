@@ -160,7 +160,7 @@ export const DEFAULT_PLATFORM_CONFIG: PlatformConfig = {
   whatsappPhone: DEFAULT_WHATSAPP_PHONE,
   cliqAlias: "يُطلب عبر واتساب قبل التحويل",
   cliqBankName: "تحويل فوري عبر كليك (CliQ)",
-  cliqHolderName: "إدارة حاسبة القياسات",
+  cliqHolderName: "إدارة شُبَّاكِي",
   trialDaysDefault: DEFAULT_TRIAL_DAYS,
   supportNote: "بعد التحويل عبر كليك أرسل صورة الحوالة وبريد حسابك على الواتساب ليتم التفعيل فوراً.",
   updatedBy: "system",
@@ -170,8 +170,8 @@ export const DEFAULT_PLANS: SubscriptionPlan[] = [
   {
     id: "starter",
     name: "الباقة الأساسية",
-    priceLabel: "10 دينار / شهرياً",
-    priceMonthlyJod: 10,
+    priceLabel: "15 دينار / شهرياً",
+    priceMonthlyJod: 15,
     maxProjects: 25,
     allowExport: false,
     allowCustomTypes: false,
@@ -192,8 +192,8 @@ export const DEFAULT_PLANS: SubscriptionPlan[] = [
   {
     id: "pro",
     name: "الباقة الاحترافية",
-    priceLabel: "20 دينار / شهرياً",
-    priceMonthlyJod: 20,
+    priceLabel: "25 دينار / شهرياً",
+    priceMonthlyJod: 25,
     maxProjects: 150,
     allowExport: true,
     allowCustomTypes: true,
@@ -378,6 +378,27 @@ export const BILLING_CYCLE_LABELS: Record<
   quarterly: { label: "3 أشهر (90 يوم)", months: 3, days: 90 },
   yearly: { label: "سنوي (365 يوم)", months: 12, days: 365 },
 };
+
+/** حساب المبلغ المقترح للتحويل عبر كليك مع خصم 10% للربع سنوي وشهرين مجاناً للسنوي */
+export function computeCyclePricing(
+  priceMonthlyJod: number,
+  cycle: BillingCycle
+): { totalJod: number; regularJod: number; savingsJod: number; badge: string } {
+  const base = Math.max(0, Number(priceMonthlyJod) || 0);
+  if (cycle === "quarterly") {
+    const regularJod = base * 3;
+    const totalJod = Math.round(regularJod * 0.9);
+    const savingsJod = Math.max(0, regularJod - totalJod);
+    return { totalJod, regularJod, savingsJod, badge: "وفّر 10%" };
+  }
+  if (cycle === "yearly") {
+    const regularJod = base * 12;
+    const totalJod = base * 10;
+    const savingsJod = Math.max(0, regularJod - totalJod);
+    return { totalJod, regularJod, savingsJod, badge: "شهران مجاناً" };
+  }
+  return { totalJod: base, regularJod: base, savingsJod: 0, badge: "" };
+}
 
 export function isAllowedSubscriptionDays(days: unknown): days is AllowedSubscriptionDays {
   return (
@@ -787,16 +808,18 @@ export function buildActivationMessage(params: {
   email: string;
   planName: string;
   cycleLabel: string;
+  totalAmountLabel?: string;
   cliqNote?: string;
   phone?: string;
 }): string {
   const lines = [
-    "السلام عليكم، أرغب بتفعيل اشتراك حاسبة القياسات عبر كليك (CliQ):",
+    "السلام عليكم، أرغب بتفعيل اشتراك شُبَّاكِي (حاسبة قياسات الشبابيك) عبر كليك (CliQ):",
     `• اسم الورشة: ${params.workshopName || "—"}`,
     `• البريد الإلكتروني للحساب: ${params.email}`,
     `• الباقة المطلوبة: ${params.planName}`,
     `• المدة: ${params.cycleLabel}`,
   ];
+  if (params.totalAmountLabel) lines.push(`• إجمالي التحويل: ${params.totalAmountLabel}`);
   if (params.phone) lines.push(`• رقم التواصل: ${params.phone}`);
   if (params.cliqNote) lines.push(`• مرجع/ملاحظة الحوالة: ${params.cliqNote}`);
   lines.push("يرجى تزويدي ببيانات كليك أو تأكيد التفعيل، وشكراً.");
@@ -828,11 +851,11 @@ export function buildExpiryReminderEmailContent(params: {
 } {
   const kind = params.isTrial ? "الفترة التجريبية" : "الاشتراك المدفوع";
   const actionVerb = params.isTrial ? "التفعيل" : "التجديد";
-  const subject = `تنبيه: متبقي ${params.remainingLabel} على انتهاء ${kind} في حاسبة القياسات`;
+  const subject = `تنبيه: متبقي ${params.remainingLabel} على انتهاء ${kind} في شُبَّاكِي`;
   const userBody = [
     `مرحباً ${params.workshopName || "عميلنا العزيز"}،`,
     "",
-    `نود تذكيرك بأنه متبقي أقل من يومين (${params.remainingLabel}) على انتهاء ${kind} لحسابك (${params.userEmail}) في حاسبة قياسات الشبابيك.`,
+    `نود تذكيرك بأنه متبقي أقل من يومين (${params.remainingLabel}) على انتهاء ${kind} لحسابك (${params.userEmail}) في تطبيق شُبَّاكِي (حاسبة قياسات الشبابيك).`,
     `تاريخ الانتهاء: ${params.expiresAtIso}`,
     "",
     `لتفادي توقف الحساب، يرجى التواصل الآن عبر واتساب (${params.whatsappPhone}) لإتمام ${actionVerb} عبر كليك (CliQ).`,

@@ -20,6 +20,7 @@ import {
   DEFAULT_WHATSAPP_PHONE,
   buildActivationMessage,
   buildWhatsAppActivationUrl,
+  computeCyclePricing,
   getPlanDefaultsById,
   resolvePlanLimits,
 } from "./types";
@@ -104,6 +105,10 @@ export function SubscriptionModal({
 
   const selectedPlan = activePlans.find((p) => p.id === selectedPlanId) || activePlans[0];
   const cycleInfo = BILLING_CYCLE_LABELS[billingCycle];
+  const selectedCyclePrice = useMemo(
+    () => computeCyclePricing(selectedPlan?.priceMonthlyJod ?? 0, billingCycle),
+    [selectedPlan?.priceMonthlyJod, billingCycle]
+  );
   const waPhoneDisplay = config.whatsappPhone || DEFAULT_WHATSAPP_PHONE;
 
   const waMessage = useMemo(
@@ -113,10 +118,30 @@ export function SubscriptionModal({
         email: tenant.email,
         planName: selectedPlan ? `${selectedPlan.name} (${selectedPlan.priceLabel})` : selectedPlanId,
         cycleLabel: cycleInfo.label,
+        totalAmountLabel:
+          selectedCyclePrice.totalJod > 0
+            ? `${selectedCyclePrice.totalJod} دينار${
+                selectedCyclePrice.savingsJod > 0
+                  ? ` (بعد توفير ${selectedCyclePrice.savingsJod} دينار — ${selectedCyclePrice.badge})`
+                  : ""
+              }`
+            : undefined,
         cliqNote: cliqNote.trim(),
         phone: phone.trim(),
       }),
-    [workshopName, tenant.workshopName, tenant.email, selectedPlan, selectedPlanId, cycleInfo.label, cliqNote, phone]
+    [
+      workshopName,
+      tenant.workshopName,
+      tenant.email,
+      selectedPlan,
+      selectedPlanId,
+      cycleInfo.label,
+      selectedCyclePrice.totalJod,
+      selectedCyclePrice.savingsJod,
+      selectedCyclePrice.badge,
+      cliqNote,
+      phone,
+    ]
   );
 
   const waUrl = useMemo(
@@ -630,22 +655,48 @@ export function SubscriptionModal({
             </div>
 
             <div className="saas-cycle-row">
-              {(["monthly", "quarterly", "yearly"] as BillingCycle[]).map((cy) => (
-                <button
-                  key={cy}
-                  type="button"
-                  className={`saas-cycle-btn${billingCycle === cy ? " on" : ""}`}
-                  onClick={() => setBillingCycle(cy)}
-                >
-                  {BILLING_CYCLE_LABELS[cy].label}
-                </button>
-              ))}
+              {(["monthly", "quarterly", "yearly"] as BillingCycle[]).map((cy) => {
+                const cp = computeCyclePricing(selectedPlan?.priceMonthlyJod ?? 0, cy);
+                return (
+                  <button
+                    key={cy}
+                    type="button"
+                    className={`saas-cycle-btn${billingCycle === cy ? " on" : ""}`}
+                    onClick={() => setBillingCycle(cy)}
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      alignItems: "center",
+                      gap: 2,
+                      paddingBlock: 8,
+                    }}
+                  >
+                    <span>{BILLING_CYCLE_LABELS[cy].label}</span>
+                    {cp.totalJod > 0 && (
+                      <small style={{ fontSize: 11, opacity: 0.9, fontWeight: 700 }}>
+                        {cp.totalJod} د.أ{cp.badge ? ` · ${cp.badge}` : ""}
+                      </small>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
           <div className="saas-section saas-cliq-box">
             <h3>2. الدفع عبر كليك (CliQ) والتفعيل بالواتساب</h3>
             <div className="saas-cliq-details">
+              {selectedCyclePrice.totalJod > 0 && (
+                <div>
+                  <span>المبلغ المطلوب ({cycleInfo.label}):</span>{" "}
+                  <b>
+                    {selectedCyclePrice.totalJod} دينار أردني
+                    {selectedCyclePrice.savingsJod > 0
+                      ? ` (وفّرت ${selectedCyclePrice.savingsJod} د.أ)`
+                      : ""}
+                  </b>
+                </div>
+              )}
               <div><span>رقم واتساب التفعيل:</span> <b dir="ltr">{waPhoneDisplay}</b></div>
               <div><span>طريقة الدفع:</span> <b>{config.cliqBankName}</b></div>
               <div><span>الاسم المستعار / CliQ Alias:</span> <b>{config.cliqAlias}</b></div>
