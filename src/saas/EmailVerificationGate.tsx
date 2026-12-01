@@ -81,7 +81,7 @@ export function EmailVerificationGate({
     <div className="saas-gate-wrap" dir="rtl">
       <div className="saas-gate-card">
         <div className="saas-gate-brand">
-          <img src={appIconUrl} alt="حاسبة القياسات" className="saas-gate-logo" />
+          <img src={appIconUrl} alt="شُبَّاكِي" className="saas-gate-logo" />
           <div>
             <h1>توثيق البريد الإلكتروني مطلوب</h1>
             <p>خطوة أمنية سريعة قبل إنشاء حساب الورشة وبدء التجربة المجانية</p>

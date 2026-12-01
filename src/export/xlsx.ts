@@ -423,7 +423,7 @@ export function buildXlsx(info: XlsxExportInfo): Blob {
     }
   }
 
-  const footerName = (info.ownerName || "").trim();
+  const footerName = (info.ownerName || "شُبَّاكِي").trim();
   const footerPhone = (info.ownerPhone || "").trim();
   const hasFooter = Boolean(footerName || footerPhone);
   const FR = hasFooter ? nextRow : Math.max(1, nextRow - 1);

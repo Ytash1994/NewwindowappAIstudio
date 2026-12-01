@@ -535,13 +535,16 @@ export function parseImportedWorkbook(sheets: ParsedSheet[]): ParsedWorkbook {
       const r = R[i] || [];
       const firstCellText = typeof r[0] === "string" ? r[0].trim() : "";
       if (
-        /ملخص إجمالي المساحات|ملخص الشبابيك المتشابهة|وباقي الشبابيك|يوسف القرعان/.test(firstCellText)
+        /ملخص إجمالي المساحات|ملخص الشبابيك المتشابهة|وباقي الشبابيك|شُبَّاكِي|شباكي/.test(firstCellText)
       ) {
         break;
       }
 
       const l = pv(r[cl]);
       const w = pv(r[cw]);
+      const rawLText = r[cl] != null ? String(r[cl]).trim() : "";
+      const rawWText = r[cw] != null ? String(r[cw]).trim() : "";
+      const isPendingMarker = /⏳|لاحق/.test(rawLText) || /⏳|لاحق/.test(rawWText);
       const rawName = cnCol >= 0 && r[cnCol] != null ? clean(String(r[cnCol])).trim().slice(0, 60) : "";
       const hasVal = r.some((v, c) => c <= maxInterestingCol && v !== "" && v != null);
 
@@ -549,6 +552,10 @@ export function parseImportedWorkbook(sheets: ParsedSheet[]): ParsedWorkbook {
         if (started) break;
         if (++blank > 3) break;
         continue;
+      }
+      if (started && l === null && w === null && !isPendingMarker) {
+        // صف تذييل (مثل اسم الورشة ورقم الهاتف) أو صف غير قياسي بعد انتهاء جدول المقاسات
+        break;
       }
       if (!started && l === null && w === null && !rawName && hr < 0) continue;
       // If we have a header row, skip an empty merge sub-header row right under header (row 4)

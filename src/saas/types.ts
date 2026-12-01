@@ -82,6 +82,12 @@ export interface TenantAccount {
   lastProjectActionId?: string;
   /** حصة الأنواع الإضافية المدفوعة للاشتراك الحالي فقط (تنطبق على الباقة الأخيرة وتُصفّر عند التجديد) */
   extraCustomTypesQuota?: number;
+  /** مؤشر قفل ذري لمنع تكرار طلبات تفعيل أو تجديد الاشتراك المعلّقة */
+  pendingSubRequestId?: string;
+  /** مؤشر قفل ذري مستقل لمنع تكرار طلبات حزمة الأنواع الإضافية المعلّقة */
+  pendingAddonRequestId?: string;
+  /** هل تمت تسوية طلبات التفعيل القديمة لهذا الحساب (يُضبط عند إنشاء حساب جديد أو عبر تسوية إدارية صريحة فقط) */
+  requestLocksReconciled?: boolean;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -878,3 +884,136 @@ export function buildExpiryReminderEmailContent(params: {
 
   return { subject, userBody, adminBody, mailtoUrl };
 }
+
+export type MyRequestsLoadStatus = "idle" | "loading" | "ready" | "error";
+
+export interface PendingRequestLockState {
+  subLocked: boolean;
+  addonLocked: boolean;
+  subReason: string | null;
+  addonReason: string | null;
+  activePendingSub: ActivationRequestDoc | null;
+  activePendingAddon: ActivationRequestDoc | null;
+  legacyUnlinkedSub: ActivationRequestDoc | null;
+  legacyUnlinkedAddon: ActivationRequestDoc | null;
+  needsLegacyReconciliation: boolean;
+  isLoading: boolean;
+  hasLoadError: boolean;
+}
+
+/**
+ * تقييم حالة أقفال الطلبات المعلّقة بنهج fail-closed:
+ * - أي حساب قديم لم تُسوَّ طلباته بعد (requestLocksReconciled !== true) يُقفل احترازياً عن إنشاء طلبات جديدة حتى تُتم الإدارة تسوية طلباته القديمة (تطابقاً مع قواعد Firestore).
+ * - أي طلب اشتراك/تجديد معلّق (أو مؤشر pendingSubRequestId نشط أو حالة pending_payment قديمة بدون مؤشر) يقفل إنشاء طلب اشتراك جديد فقط.
+ * - أي طلب حزمة أنواع إضافية معلّق (أو مؤشر pendingAddonRequestId نشط) يقفل إنشاء طلب حزمة جديد فقط، بشكل مستقل تماماً عن قفل الاشتراك.
+ * - عند فشل تحميل قائمة الطلبات (error) أو أثناء التحميل (loading) يُغلق الإنشاء احترازياً حتى يتم التحقق.
+ */
+export function evaluatePendingRequestLocks(
+  tenant: Pick<
+    TenantAccount,
+    "subscriptionStatus" | "pendingSubRequestId" | "pendingAddonRequestId" | "requestLocksReconciled"
+  > | null,
+  myRequests: ActivationRequestDoc[],
+  loadStatus: MyRequestsLoadStatus
+): PendingRequestLockState {
+  const pendingSubs = myRequests.filter(
+    (r) => r.status === "pending" && r.requestType !== "extra_types_addon"
+  );
+  const pendingAddons = myRequests.filter(
+    (r) => r.status === "pending" && r.requestType === "extra_types_addon"
+  );
+
+  const subPtr = (tenant?.pendingSubRequestId || "").trim();
+  const addonPtr = (tenant?.pendingAddonRequestId || "").trim();
+  const needsLegacyReconciliation = Boolean(tenant && tenant.requestLocksReconciled !== true);
+
+  const subPtrDoc = subPtr ? myRequests.find((r) => r.id === subPtr) || null : null;
+  const addonPtrDoc = addonPtr ? myRequests.find((r) => r.id === addonPtr) || null : null;
+
+  const activePendingSub =
+    (subPtrDoc && subPtrDoc.status === "pending" ? subPtrDoc : null) || pendingSubs[0] || null;
+  const activePendingAddon =
+    (addonPtrDoc && addonPtrDoc.status === "pending" ? addonPtrDoc : null) ||
+    pendingAddons[0] ||
+    null;
+
+  const legacyUnlinkedSub =
+    !subPtr && pendingSubs.length > 0 ? pendingSubs[0] : null;
+  const legacyUnlinkedAddon =
+    !addonPtr && pendingAddons.length > 0 ? pendingAddons[0] : null;
+
+  const isLoading = loadStatus === "loading" || loadStatus === "idle";
+  const hasLoadError = loadStatus === "error";
+
+  // فحص قفل الاشتراك / التجديد (fail-closed)
+  let subLocked = false;
+  let subReason: string | null = null;
+  if (tenant?.subscriptionStatus === "suspended") {
+    subLocked = true;
+    subReason = "الحساب موقوف حالياً من الإدارة؛ يرجى التواصل عبر واتساب لمراجعة حالة الحساب.";
+  } else if (activePendingSub) {
+    subLocked = true;
+    subReason =
+      "لديك طلب اشتراك أو تجديد قيد المراجعة الإدارية حالياً. لا يمكن إرسال طلب جديد قبل البتّ في الطلب الحالي.";
+  } else if (subPtr && (!subPtrDoc || subPtrDoc.status === "pending")) {
+    // مؤشر نشط لم يتأكد بعد أنه منتهٍ (معلّق أو مفقود) -> إغلاق احترازي
+    subLocked = true;
+    subReason =
+      "يوجد طلب اشتراك مرتبط بحسابك قيد المراجعة الإدارية حالياً. اضغط «تحديث حالة الحساب» للتحقق.";
+  } else if (!subPtr && tenant?.subscriptionStatus === "pending_payment") {
+    // حالة قديمة (legacy pending_payment) بدون مؤشر -> إغلاق احترازي مطابق لقواعد Firestore
+    subLocked = true;
+    subReason =
+      "حسابك بانتظار مراجعة طلب دفع سابق. لا يمكن إرسال طلب مكرر قبل مراجعة الإدارة للطلب المعلّق.";
+  } else if (needsLegacyReconciliation) {
+    subLocked = true;
+    subReason =
+      "يتطلب حسابك تسوية سريعة لطلبات التفعيل السابقة من الإدارة قبل إرسال طلب جديد. يرجى التواصل عبر واتساب.";
+  } else if (hasLoadError) {
+    subLocked = true;
+    subReason =
+      "تعذر التحقق من طلباتك المعلّقة حالياً. اضغط «تحديث حالة الحساب» قبل إرسال أي طلب جديد.";
+  } else if (isLoading) {
+    subLocked = true;
+    subReason = "جارٍ التحقق من حالة طلبات التفعيل الحالية...";
+  }
+
+  // فحص قفل حزمة الأنواع الإضافية (مستقل تماماً عن قفل الاشتراك)
+  let addonLocked = false;
+  let addonReason: string | null = null;
+  if (activePendingAddon) {
+    addonLocked = true;
+    addonReason =
+      "لديك طلب حزمة أنواع إضافية قيد المراجعة الإدارية حالياً. لا يمكن إرسال طلب حزمة جديد قبل البتّ في الطلب الحالي.";
+  } else if (addonPtr && (!addonPtrDoc || addonPtrDoc.status === "pending")) {
+    addonLocked = true;
+    addonReason =
+      "يوجد طلب حزمة أنواع إضافية مرتبط بحسابك قيد المراجعة الإدارية حالياً. اضغط «تحديث حالة الحساب» للتحقق.";
+  } else if (needsLegacyReconciliation) {
+    addonLocked = true;
+    addonReason =
+      "يتطلب حسابك تسوية سريعة لطلبات التفعيل السابقة من الإدارة قبل إرسال طلب حزمة إضافية جديد. يرجى التواصل عبر واتساب.";
+  } else if (hasLoadError) {
+    addonLocked = true;
+    addonReason =
+      "تعذر التحقق من طلبات الحزم المعلّقة حالياً. اضغط «تحديث حالة الحساب» قبل إرسال أي طلب جديد.";
+  } else if (isLoading) {
+    addonLocked = true;
+    addonReason = "جارٍ التحقق من حالة طلبات الحزم الحالية...";
+  }
+
+  return {
+    subLocked,
+    addonLocked,
+    subReason,
+    addonReason,
+    activePendingSub,
+    activePendingAddon,
+    legacyUnlinkedSub,
+    legacyUnlinkedAddon,
+    needsLegacyReconciliation,
+    isLoading,
+    hasLoadError,
+  };
+}
+

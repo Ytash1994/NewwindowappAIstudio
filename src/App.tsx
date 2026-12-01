@@ -65,6 +65,7 @@ import {
 } from "./saas/types";
 import type {
   ActivationRequestDoc,
+  MyRequestsLoadStatus,
   PlatformConfig,
   SubscriptionPlan,
   TenantAccount,
@@ -73,7 +74,7 @@ import {
   confirmInAppPasswordReset,
   deleteCloudProject,
   ensureTenantAndDefaults,
-  fetchMyActivationRequests,
+  fetchMyActivationRequestsStrict,
   fetchPlans,
   fetchPlatformConfig,
   fetchServerTimeOffsetMs,
@@ -89,10 +90,12 @@ import {
 import {
   cleanupLegacyGlobalKeys,
   consumePendingSignupProfile,
+  loadScopedExportSpecs,
   loadScopedProjects,
   readScopedRawState,
   savePendingSignupProfile,
   saveScopedAppState,
+  saveScopedExportSpecs,
   saveScopedProjects,
 } from "./saas/storage";
 import appIconUrl from "./assets/app-icon.png";
@@ -468,6 +471,7 @@ export default function App() {
   const [plans, setPlans] = useState<SubscriptionPlan[]>(DEFAULT_PLANS);
   const [platformConfig, setPlatformConfig] = useState<PlatformConfig>(DEFAULT_PLATFORM_CONFIG);
   const [myRequests, setMyRequests] = useState<ActivationRequestDoc[]>([]);
+  const [myRequestsStatus, setMyRequestsStatus] = useState<MyRequestsLoadStatus>("idle");
   const [adminPendingCount, setAdminPendingCount] = useState(0);
   const [adminExpiringCount, setAdminExpiringCount] = useState(0);
   const [subModalOpen, setSubModalOpen] = useState(false);
@@ -644,7 +648,12 @@ export default function App() {
   }, [res.data, state.unit]);
 
   const estimatedQuoteJod = useMemo(() => {
-    const price = Number(String(specPricePerSqm || "").replace(/[^\d.]/g, ""));
+    const normalized = String(specPricePerSqm || "")
+      .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+      .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+      .replace(/[٫,]/g, ".")
+      .replace(/[^\d.]/g, "");
+    const price = Number(normalized);
     if (!Number.isFinite(price) || price <= 0 || totalOpeningSqM <= 0) return null;
     return {
       pricePerSqm: price,
@@ -725,9 +734,25 @@ export default function App() {
     loadedStorageUidRef.current = authUser.uid;
     setState(loadScopedInitialState(authUser.uid));
     setProjects(loadScopedProjects(authUser.uid));
+    const savedSpecs = loadScopedExportSpecs(authUser.uid);
+    setSpecColor(savedSpecs.color);
+    setSpecGlass(savedSpecs.glass);
+    setSpecNotes(savedSpecs.notes);
+    setSpecPricePerSqm(savedSpecs.pricePerSqm);
     setPjName("");
     setNewProjName("");
   }, [authUser, emailVerifiedFlag]);
+
+  // حفظ تفاصيل التنفيذ والتسعير السريع محلياً بشكل معزول لكل مستخدم حتى لا تضيع عند تحديث الصفحة
+  useEffect(() => {
+    if (!authUser || !emailVerifiedFlag || loadedStorageUidRef.current !== authUser.uid) return;
+    saveScopedExportSpecs(authUser.uid, {
+      color: specColor,
+      glass: specGlass,
+      notes: specNotes,
+      pricePerSqm: specPricePerSqm,
+    });
+  }, [authUser, emailVerifiedFlag, specColor, specGlass, specNotes, specPricePerSqm]);
 
   // تهيئة حساب الورشة وجلب الإعدادات والباقات مرة واحدة فقط بعد توثيق البريد (توفير حصة Spark بدون onSnapshot)
   useEffect(() => {
@@ -781,33 +806,56 @@ export default function App() {
     };
   }, [authUser, tenantLoaded, tenantAccess.allowed, toast]);
 
-  // جلب طلبات التفعيل عند الحاجة فقط (عند فتح نافذة الاشتراك أو قفل الحساب أو وجود طلب قيد المراجعة)
+  // جلب طلبات التفعيل بنهج fail-closed عند الحاجة فقط (عند فتح نافذة الاشتراك أو قفل الحساب أو وجود طلب/مؤشر معلّق)
   useEffect(() => {
-    if (!authUser || !emailVerifiedFlag || !tenantLoaded) return;
+    if (!authUser || !emailVerifiedFlag || !tenantLoaded) {
+      setMyRequests([]);
+      setMyRequestsStatus("idle");
+      return;
+    }
     const needsReqs =
-      subModalOpen || !tenantAccess.allowed || tenant?.subscriptionStatus === "pending_payment";
+      subModalOpen ||
+      !tenantAccess.allowed ||
+      tenant?.subscriptionStatus === "pending_payment" ||
+      Boolean(tenant?.pendingSubRequestId) ||
+      Boolean(tenant?.pendingAddonRequestId);
     if (!needsReqs) return;
     let active = true;
-    fetchMyActivationRequests(authUser.uid)
+    setMyRequestsStatus("loading");
+    fetchMyActivationRequestsStrict(authUser.uid)
       .then((reqs) => {
-        if (active) setMyRequests(reqs);
+        if (!active) return;
+        setMyRequests(reqs);
+        setMyRequestsStatus("ready");
       })
       .catch(() => {
-        // تجاهل صامت
+        if (!active) return;
+        setMyRequestsStatus("error");
       });
     return () => {
       active = false;
     };
-  }, [authUser, emailVerifiedFlag, tenantLoaded, subModalOpen, tenantAccess.allowed, tenant?.subscriptionStatus]);
+  }, [
+    authUser,
+    emailVerifiedFlag,
+    tenantLoaded,
+    subModalOpen,
+    tenantAccess.allowed,
+    tenant?.subscriptionStatus,
+    tenant?.pendingSubRequestId,
+    tenant?.pendingAddonRequestId,
+  ]);
 
   // تحديث فوري لحالة الحساب وطلبات التفعيل عند الضغط على «تحديث حالة الحساب» أو بعد تقديم طلب كليك
   const refreshAccountState = useCallback(async () => {
     if (!authUser || !emailVerifiedFlag) return;
-    const [freshTenant, freshReqs] = await Promise.all([
+    setMyRequestsStatus("loading");
+    const [tenantRes, reqsRes] = await Promise.allSettled([
       fetchTenant(authUser.uid),
-      fetchMyActivationRequests(authUser.uid),
+      fetchMyActivationRequestsStrict(authUser.uid),
     ]);
-    if (freshTenant) {
+    if (tenantRes.status === "fulfilled" && tenantRes.value) {
+      const freshTenant = tenantRes.value;
       setTenant(freshTenant);
       const nextAccess = evaluateTenantAccess(freshTenant, Date.now() + serverOffsetMs, {
         emailVerified: emailVerifiedFlag,
@@ -821,7 +869,12 @@ export default function App() {
         }
       }
     }
-    setMyRequests(freshReqs);
+    if (reqsRes.status === "fulfilled") {
+      setMyRequests(reqsRes.value);
+      setMyRequestsStatus("ready");
+    } else {
+      setMyRequestsStatus("error");
+    }
   }, [authUser, emailVerifiedFlag, serverOffsetMs]);
 
   const refreshPlatformData = useCallback(async () => {
@@ -2863,7 +2916,7 @@ export default function App() {
               data: b64,
             });
             setOpenBar({
-              txt: "✓ تم حفظ الملف في «التنزيلات / حاسبة القياسات»",
+              txt: "✓ تم حفظ الملف في «التنزيلات / شُبَّاكِي»",
               web: false,
               uri: out?.uri,
               mime,
@@ -3259,6 +3312,15 @@ export default function App() {
         txt += `${fmt(g.L, state.unit)} × ${fmt(g.W, state.unit)}  =  ${g.cnt} شبابيك  (الأرقام: ${g.nums.join("، ")})\n`;
       });
     }
+    const extraNotes = exportNotes();
+    if (extraNotes.length) {
+      txt += `\nتفاصيل وملاحظات:\n• ${extraNotes.join("\n• ")}\n`;
+    }
+    const ownerName = (tenant?.workshopName || tenant?.displayName || authUser?.displayName || "").trim();
+    const ownerPhone = (tenant?.phone || "").trim();
+    if (ownerName || ownerPhone) {
+      txt += `\n— ${[ownerName, ownerPhone].filter(Boolean).join(" | ")}\n`;
+    }
     return txt;
   };
 
@@ -3284,7 +3346,7 @@ export default function App() {
       data: cleanData,
     };
     const blob = new Blob([JSON.stringify(payload, null, 1)], { type: "application/json" });
-    saveBlob(blob, `نسخة_احتياطية_حاسبة_القياسات_${dstr()}.json`, "application/json", "save");
+    saveBlob(blob, `نسخة_احتياطية_شباكي_${dstr()}.json`, "application/json", "save");
   };
 
   const handleBackupFile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -4149,6 +4211,7 @@ export default function App() {
           plans={plans}
           config={platformConfig}
           myRequests={myRequests}
+          myRequestsStatus={myRequestsStatus}
           onRefreshAccount={refreshAccountState}
           onSignOut={handleSignOut}
           onToast={toast}
@@ -4875,19 +4938,6 @@ export default function App() {
                   استيراد من Excel
                 </button>
               </div>
-              {typeof window !== "undefined" && window.location.protocol.startsWith("http") && (
-                <div className="row">
-                  <a
-                    href="/window-calc.html"
-                    download="حاسبة_القياسات.html"
-                    className="btn p sm"
-                    style={{ width: "100%", textDecoration: "none" }}
-                  >
-                    <Download className="ico-sm" aria-hidden="true" />
-                    تنزيل نسخة ملف HTML واحد (للتشغيل بدون إنترنت)
-                  </a>
-                </div>
-              )}
               <input
                 ref={bkFileRef}
                 type="file"
@@ -7584,6 +7634,7 @@ export default function App() {
           plans={plans}
           config={platformConfig}
           myRequests={myRequests}
+          myRequestsStatus={myRequestsStatus}
           onClose={() => setSubModalOpen(false)}
           onRefreshAccount={refreshAccountState}
           onSignOut={handleSignOut}

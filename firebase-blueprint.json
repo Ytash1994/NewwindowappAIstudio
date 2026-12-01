@@ -63,6 +63,9 @@
         "projectCount": { "type": "number" },
         "lastProjectActionId": { "type": "string", "maxLength": 128 },
         "extraCustomTypesQuota": { "type": "number" },
+        "pendingSubRequestId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]*$" },
+        "pendingAddonRequestId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]*$" },
+        "requestLocksReconciled": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

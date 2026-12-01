@@ -27,8 +27,8 @@ export const PAL_KEY = "winCalcPal";
 export const FONT_KEY = "winCalcFontScale";
 export const WELCOME_KEY = "winCalcWelcome";
 
-export const SIG_NAME = 'يوسف القرعان " أبو فارس "';
-export const SIG_PHONE = "+962795467235";
+export const SIG_NAME = "شُبَّاكِي";
+export const SIG_PHONE = "";
 
 export const BASE_FIELDS: [string, string, string][] = [
   ["M", "حلق", "الطول (جنب الحلق)"],

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import type { User } from "firebase/auth";
 import {
   Check,
@@ -21,12 +21,14 @@ import {
   buildActivationMessage,
   buildWhatsAppActivationUrl,
   computeCyclePricing,
+  evaluatePendingRequestLocks,
   getPlanDefaultsById,
   resolvePlanLimits,
 } from "./types";
 import type {
   ActivationRequestDoc,
   BillingCycle,
+  MyRequestsLoadStatus,
   PlatformConfig,
   SubscriptionPlan,
   TenantAccount,
@@ -37,6 +39,7 @@ import {
   linkPasswordToAccount,
   sendOwnPasswordReset,
   submitActivationRequest,
+  updatePendingActivationRequest,
   updateTenantProfile,
 } from "./service";
 
@@ -48,6 +51,7 @@ interface SubscriptionModalProps {
   plans: SubscriptionPlan[];
   config: PlatformConfig;
   myRequests: ActivationRequestDoc[];
+  myRequestsStatus?: MyRequestsLoadStatus;
   onClose?: () => void;
   onRefreshAccount?: () => Promise<void>;
   onSignOut: () => Promise<void>;
@@ -62,6 +66,7 @@ export function SubscriptionModal({
   plans,
   config,
   myRequests,
+  myRequestsStatus = "ready",
   onClose,
   onRefreshAccount,
   onSignOut,
@@ -81,6 +86,7 @@ export function SubscriptionModal({
   const [cliqNote, setCliqNote] = useState<string>("");
   const [addonNote, setAddonNote] = useState<string>("");
   const [submitting, setSubmitting] = useState(false);
+  const [updatingNote, setUpdatingNote] = useState(false);
   const [submittingAddon, setSubmittingAddon] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -89,6 +95,9 @@ export function SubscriptionModal({
   const [confirmNewPass, setConfirmNewPass] = useState("");
   const [passBusy, setPassBusy] = useState(false);
   const [passwordLinkedNow, setPasswordLinkedNow] = useState(false);
+  // حراس تزامن فوريون لمنع النقر المزدوج السريع قبل إعادة تصيير React
+  const subInFlightRef = useRef(false);
+  const addonInFlightRef = useRef(false);
 
   const hasPasswordProvider = useMemo(
     () =>
@@ -173,12 +182,12 @@ export function SubscriptionModal({
     waPhoneDisplay,
   ]);
 
-  const latestPending = myRequests.find(
-    (r) => r.status === "pending" && r.requestType !== "extra_types_addon"
+  const lockState = useMemo(
+    () => evaluatePendingRequestLocks(tenant, myRequests, myRequestsStatus),
+    [tenant, myRequests, myRequestsStatus]
   );
-  const latestPendingAddon = myRequests.find(
-    (r) => r.status === "pending" && r.requestType === "extra_types_addon"
-  );
+  const latestPending = lockState.activePendingSub;
+  const latestPendingAddon = lockState.activePendingAddon;
 
   const handleRefresh = async () => {
     if (!onRefreshAccount) return;
@@ -194,6 +203,16 @@ export function SubscriptionModal({
   };
 
   const handleRequestExtraTypesAddon = async () => {
+    if (addonInFlightRef.current || submittingAddon) return;
+    if (lockState.addonLocked) {
+      onToast(
+        lockState.addonReason ||
+          "لديك طلب حزمة أنواع إضافية قيد المراجعة الإدارية حالياً.",
+        3800
+      );
+      return;
+    }
+    addonInFlightRef.current = true;
     setSubmittingAddon(true);
     try {
       await submitActivationRequest(user, {
@@ -212,8 +231,10 @@ export function SubscriptionModal({
       await onRefreshAccount?.();
       onToast("تم تسجيل طلب حزمة الأنواع الإضافية بنجاح! سيتم إضافتها لحسابك فور تأكيد حوالة كليك ✓", 4200);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "تعذر تسجيل طلب الحزمة الإضافية", 3800);
+      await onRefreshAccount?.();
+      onToast(err instanceof Error ? err.message : "تعذر تسجيل طلب الحزمة الإضافية", 4000);
     } finally {
+      addonInFlightRef.current = false;
       setSubmittingAddon(false);
     }
   };
@@ -235,6 +256,16 @@ export function SubscriptionModal({
   };
 
   const handleRegisterRequest = async () => {
+    if (subInFlightRef.current || submitting) return;
+    if (lockState.subLocked) {
+      onToast(
+        lockState.subReason ||
+          "لديك بالفعل طلب اشتراك قيد المراجعة الإدارية حالياً.",
+        3800
+      );
+      return;
+    }
+    subInFlightRef.current = true;
     setSubmitting(true);
     try {
       if (workshopName.trim() !== tenant.workshopName || phone.trim() !== tenant.phone) {
@@ -253,10 +284,37 @@ export function SubscriptionModal({
       setCliqNote("");
       await onRefreshAccount?.();
       onToast("تم تسجيل طلب التفعيل في النظام! أرسله الآن عبر واتساب لتسريع التفعيل ✓", 4000);
-    } catch {
-      onToast("تعذر تسجيل طلب التفعيل، يرجى المحاولة مرة أخرى");
+    } catch (err) {
+      await onRefreshAccount?.();
+      onToast(
+        err instanceof Error ? err.message : "تعذر تسجيل طلب التفعيل، يرجى المحاولة مرة أخرى",
+        4200
+      );
     } finally {
+      subInFlightRef.current = false;
       setSubmitting(false);
+    }
+  };
+
+  const handleUpdatePendingNote = async () => {
+    if (!latestPending || updatingNote) return;
+    if (!cliqNote.trim()) {
+      onToast("أدخل مرجع أو ملاحظة حوالة كليك أولاً لتحديث الطلب الحالي", 3200);
+      return;
+    }
+    setUpdatingNote(true);
+    try {
+      await updatePendingActivationRequest(user, latestPending.id, {
+        cliqNote: cliqNote.trim(),
+        phone: phone.trim() || latestPending.phone,
+      });
+      setCliqNote("");
+      await onRefreshAccount?.();
+      onToast("تم تحديث ملاحظة حوالة كليك على طلبك المعلّق الحالي ✓", 3800);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "تعذر تحديث ملاحظة الطلب الحالي", 3800);
+    } finally {
+      setUpdatingNote(false);
     }
   };
 
@@ -384,22 +442,29 @@ export function SubscriptionModal({
         </div>
       )}
 
-      {(latestPending || access.hasPendingPayment) && (
+      {(latestPending || access.hasPendingPayment || Boolean(tenant.pendingSubRequestId)) && (
         <div className="saas-pending-banner">
           <Clock className="ico-sm" aria-hidden="true" />
           <div>
-            <b>لديك طلب دفع قيد المراجعة الإدارية</b>
+            <b>لديك طلب اشتراك أو تجديد قيد المراجعة الإدارية</b>
             <small>
               {latestPending ? (
                 <>
                   الباقة: {activePlans.find((p) => p.id === latestPending.planId)?.name || latestPending.planId} ·{" "}
-                  {BILLING_CYCLE_LABELS[latestPending.billingCycle]?.label} —{" "}
+                  {BILLING_CYCLE_LABELS[latestPending.billingCycle]?.label}
+                  {latestPending.cliqNote ? ` · الملاحظة: ${latestPending.cliqNote}` : ""} —{" "}
                 </>
               ) : null}
-              تقديم الطلب لا يفعّل الاشتراك تلقائياً؛ عند تأكيد المدير لاستلام حوالة كليك تبدأ مدة
+              لا يمكن إرسال طلب اشتراك مكرر قبل البتّ في الطلب الحالي. عند تأكيد المدير لاستلام حوالة كليك تبدأ مدة
               الباقة من تاريخ التأكيد ويُفتح حسابك فور الضغط على «تحديث حالة الحساب».
             </small>
           </div>
+        </div>
+      )}
+
+      {lockState.hasLoadError && (
+        <div className="saas-note-banner">
+          <b>تعذر التحقق من طلباتك المعلّقة حالياً:</b> يرجى الضغط على «تحديث حالة الحساب» أسفل النافذة قبل إرسال أي طلب جديد لتفادي تكرار الطلبات.
         </div>
       )}
 
@@ -544,12 +609,17 @@ export function SubscriptionModal({
             <b>{currentLimits.extraTypesPackPriceJod} دنانير</b> تُدفع مرة واحدة مع اشتراكك الحالي عبر كليك (CliQ).
           </p>
 
-          {latestPendingAddon && (
+          {(latestPendingAddon || Boolean(tenant.pendingAddonRequestId)) && (
             <div className="saas-pending-banner">
               <Clock className="ico-sm" aria-hidden="true" />
               <div>
-                <b>لديك طلب حزمة أنواع إضافية قيد المراجعة (+{latestPendingAddon.extraTypesCount || currentLimits.extraTypesPackSize} أنواع)</b>
-                <small>ستُضاف الحصة لحسابك فور تأكيد المدير لحوالة كليك دون انقطاع اشتراكك.</small>
+                <b>
+                  لديك طلب حزمة أنواع إضافية قيد المراجعة (+
+                  {latestPendingAddon?.extraTypesCount || currentLimits.extraTypesPackSize} أنواع)
+                </b>
+                <small>
+                  لا يمكن إرسال طلب حزمة جديد قبل مراجعة الإدارة للطلب الحالي. ستُضاف الحصة لحسابك فور تأكيد حوالة كليك دون انقطاع اشتراكك.
+                </small>
               </div>
             </div>
           )}
@@ -559,6 +629,7 @@ export function SubscriptionModal({
             <input
               value={addonNote}
               maxLength={300}
+              disabled={lockState.addonLocked}
               placeholder="مثال: حوالة كليك لحزمة الأنواع الإضافية"
               onChange={(e) => setAddonNote(e.target.value)}
             />
@@ -568,14 +639,20 @@ export function SubscriptionModal({
             <button
               type="button"
               className="btn p full"
-              disabled={submittingAddon}
+              disabled={submittingAddon || lockState.addonLocked}
               onClick={() => void handleRequestExtraTypesAddon()}
             >
               <ShieldCheck className="ico-sm" aria-hidden="true" />
               <span>
                 {submittingAddon
                   ? "جارٍ تسجيل الطلب..."
-                  : `طلب +${currentLimits.extraTypesPackSize} أنواع إضافية (${currentLimits.extraTypesPackPriceJod} دنانير — مرة واحدة)`}
+                  : lockState.addonLocked
+                    ? lockState.hasLoadError
+                      ? "حدّث حالة الحساب للتحقق من طلبات الحزمة"
+                      : lockState.isLoading
+                        ? "جارٍ التحقق من طلبات الحزمة..."
+                        : "يوجد طلب حزمة قيد المراجعة بالفعل"
+                    : `طلب +${currentLimits.extraTypesPackSize} أنواع إضافية (${currentLimits.extraTypesPackPriceJod} دنانير — مرة واحدة)`}
               </span>
             </button>
             <a
@@ -705,25 +782,56 @@ export function SubscriptionModal({
             {config.supportNote && <p className="saas-cliq-note">{config.supportNote}</p>}
 
             <label className="saas-note-input">
-              <span>ملاحظة أو رقم مرجع حوالة كليك (اختياري)</span>
+              <span>
+                {latestPending
+                  ? "تحديث مرجع أو ملاحظة حوالة كليك على طلبك المعلّق الحالي"
+                  : "ملاحظة أو رقم مرجع حوالة كليك (اختياري)"}
+              </span>
               <input
                 value={cliqNote}
                 maxLength={300}
+                disabled={lockState.subLocked && !latestPending}
                 placeholder="مثال: تم التحويل من حساب محمد - مرجع 12345"
                 onChange={(e) => setCliqNote(e.target.value)}
               />
             </label>
 
             <div className="saas-action-stack">
-              <button
-                type="button"
-                className="btn p full"
-                disabled={submitting}
-                onClick={handleRegisterRequest}
-              >
-                <ShieldCheck className="ico-sm" aria-hidden="true" />
-                <span>{submitting ? "جاري تسجيل الطلب..." : "تسجيل طلب التفعيل في النظام"}</span>
-              </button>
+              {latestPending ? (
+                <button
+                  type="button"
+                  className="btn p full"
+                  disabled={updatingNote || !cliqNote.trim()}
+                  onClick={() => void handleUpdatePendingNote()}
+                >
+                  <ShieldCheck className="ico-sm" aria-hidden="true" />
+                  <span>
+                    {updatingNote
+                      ? "جارٍ تحديث الملاحظة..."
+                      : "تحديث ملاحظة كليك على الطلب المعلّق الحالي"}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn p full"
+                  disabled={submitting || lockState.subLocked}
+                  onClick={() => void handleRegisterRequest()}
+                >
+                  <ShieldCheck className="ico-sm" aria-hidden="true" />
+                  <span>
+                    {submitting
+                      ? "جاري تسجيل الطلب..."
+                      : lockState.subLocked
+                        ? lockState.hasLoadError
+                          ? "حدّث حالة الحساب للتحقق من طلباتك"
+                          : lockState.isLoading
+                            ? "جارٍ التحقق من حالة الطلبات..."
+                            : "يوجد طلب اشتراك قيد المراجعة بالفعل"
+                        : "تسجيل طلب التفعيل في النظام"}
+                  </span>
+                </button>
+              )}
 
               <a
                 href={waUrl}
@@ -731,13 +839,17 @@ export function SubscriptionModal({
                 rel="noopener noreferrer"
                 className="btn g full"
                 onClick={() => {
-                  if (!latestPending) {
+                  if (!lockState.subLocked && !submitting && !subInFlightRef.current) {
                     void handleRegisterRequest();
                   }
                 }}
               >
                 <MessageCircle className="ico-sm" aria-hidden="true" />
-                <span>طلب التفعيل عبر واتساب ({waPhoneDisplay})</span>
+                <span>
+                  {lockState.subLocked
+                    ? `متابعة الطلب عبر واتساب (${waPhoneDisplay})`
+                    : `طلب التفعيل عبر واتساب (${waPhoneDisplay})`}
+                </span>
               </a>
 
               <button type="button" className="btn sm full" onClick={handleCopyMessage}>

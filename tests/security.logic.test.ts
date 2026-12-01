@@ -19,6 +19,7 @@ import type { StorageLike } from "../src/saas/storage";
 import { assertSnapshotWithinPlanLimits } from "../src/saas/service";
 import {
   DEFAULT_PLANS,
+  evaluatePendingRequestLocks,
   evaluateTenantAccess,
   getSubscriptionExpiryMs,
   getTrialExpiryMs,
@@ -27,8 +28,23 @@ import {
   resolvePlanLimits,
   resolveServerVerifiedStatusCandidates,
 } from "../src/saas/types";
-import type { TenantAccount } from "../src/saas/types";
+import type { ActivationRequestDoc, TenantAccount } from "../src/saas/types";
 import type { AppState } from "../src/types";
+import {
+  MAX_MIGRATION_BATCH_SIZE,
+  MigrationOperationError,
+  analyzeTenantMigration,
+  buildBatchReconciliationDryRun,
+  buildMigrationInventory,
+  buildMigrationReportJson,
+  buildOrphanClearDryRunPlan,
+  buildStalePendingPaymentDryRunPlan,
+  buildTenantReconciliationPlan,
+  isRetryableMigrationErrorCode,
+  runSafeMigrationBatch,
+  selectRetryableFailedPlans,
+  verifyReconciledTenantSnapshot,
+} from "../src/saas/migration";
 
 let passed = 0;
 
@@ -72,6 +88,7 @@ function makeTenant(overrides: Partial<TenantAccount>): TenantAccount {
     adminNote: "",
     projectCount: 0,
     extraCustomTypesQuota: 0,
+    requestLocksReconciled: true,
     createdAt: Timestamp.fromMillis(1_700_000_000_000),
     updatedAt: Timestamp.fromMillis(1_700_000_000_000),
     ...overrides,
@@ -541,7 +558,7 @@ runTest("التحقق من الالتزام التام بخطة Firebase Spark �
   const fbJson = JSON.parse(fs.readFileSync(path.resolve("firebase.json"), "utf8"));
   assert.equal(fbJson.hosting.public, "dist");
   assert.equal(fbJson.firestore.rules, "firestore.rules");
-  assert.equal(fbJson.emulators.firestore.port, 8080);
+  assert.equal(fbJson.emulators.firestore.port, 8899);
   assert.ok(
     Array.isArray(fbJson.hosting.rewrites) &&
       fbJson.hosting.rewrites.some((r: { source: string; destination: string }) => r.source === "**" && r.destination === "/index.html"),
@@ -618,10 +635,11 @@ runTest("التحقق من الالتزام التام بخطة Firebase Spark �
   assert.ok(rulesText.includes("planAllowsCustomFields"));
   assert.ok(rulesText.includes("planAllowsExtraTypesAddon"));
   assert.ok(
-    rulesText.includes(
-      "incoming().requestType == 'extra_types_addon' &&\n            get(/databases/$(database)/documents/tenants/$(request.auth.uid)).data.subscriptionStatus == 'active' &&\n            hasActiveTenantAccess(get(/databases/$(database)/documents/tenants/$(request.auth.uid)).data)"
-    ),
-    "يجب التحقق من hasActiveTenantAccess عند طلب extra_types_addon لمنع الحسابات المنتهية"
+    rulesText.includes("isAddonRequest(incoming())") &&
+      rulesText.includes("canAcquireAddonLock(get(/databases/$(database)/documents/tenants/$(request.auth.uid)).data)") &&
+      rulesText.includes("get(/databases/$(database)/documents/tenants/$(request.auth.uid)).data.subscriptionStatus == 'active'") &&
+      rulesText.includes("hasActiveTenantAccess(get(/databases/$(database)/documents/tenants/$(request.auth.uid)).data)"),
+    "يجب التحقق من القفل الذري و hasActiveTenantAccess عند طلب extra_types_addon لمنع الحسابات المنتهية أو المكررة"
   );
   assert.ok(rulesText.includes("existing().status == 'pending'"));
   assert.ok(rulesText.includes("match /admins/{adminUid} {\n      allow read, write: if false;\n    }"));
@@ -777,8 +795,13 @@ runTest("توقيت الاشتراكات الخادمي: activatedAt + subscript
   assert.ok(rulesText.includes("isValidSubscriptionDays(incoming().subscriptionDays)"));
   assert.ok(rulesText.includes("incoming().activeUntil == null"));
   assert.ok(rulesText.includes("request.time <= tenantData.activatedAt + duration.value(tenantData.subscriptionDays, 'd')"));
-  assert.ok(rulesText.includes("activatedAtUnchanged(incoming(), existing())"));
-  assert.ok(rulesText.includes("subscriptionDaysUnchanged(incoming(), existing())"));
+  const a2Block = rulesText.slice(
+    rulesText.indexOf("// Branch A2:"),
+    rulesText.indexOf("function canOwnerChangeSubPtr")
+  );
+  assert.ok(a2Block.includes("keys.hasOnly(["), "Branch A2 يجب أن يقيّد المفاتيح المعدّلة بـ keys.hasOnly");
+  assert.equal(a2Block.includes("'activatedAt'"), false, "Branch A2 يجب ألا يسمح بتعديل activatedAt");
+  assert.equal(a2Block.includes("'subscriptionDays'"), false, "Branch A2 يجب ألا يسمح بتعديل subscriptionDays");
 });
 
 runTest("توحيد التحقق الزمني في العمليات الإدارية: إلغاء الاعتماد على ساعة جهاز المدير وتمديد التجربة الخادمي", () => {
@@ -903,10 +926,16 @@ runTest("توحيد التحقق الزمني في العمليات الإدار
   assert.ok(rulesText.includes("function hasValidTrialAccess(tenantData)"));
   assert.ok(rulesText.includes("incoming().trialExtendedAt == request.time"));
   assert.ok(rulesText.includes("isValidTrialExtensionDays(incoming().trialExtensionDays)"));
-  assert.ok(rulesText.includes("trialExtendedAtUnchanged(incoming(), existing())"));
-  assert.ok(rulesText.includes("trialExtensionDaysUnchanged(incoming(), existing())"));
+  const a2BlockTrial = rulesText.slice(
+    rulesText.indexOf("// Branch A2:"),
+    rulesText.indexOf("function canOwnerChangeSubPtr")
+  );
+  assert.equal(a2BlockTrial.includes("'trialExtendedAt'"), false, "Branch A2 يجب ألا يسمح بتعديل trialExtendedAt");
+  assert.equal(a2BlockTrial.includes("'trialExtensionDays'"), false, "Branch A2 يجب ألا يسمح بتعديل trialExtensionDays");
   assert.ok(
-    rulesText.includes("incoming().subscriptionStatus == 'expired' &&\n                existing().subscriptionStatus in ['suspended', 'pending_payment', 'trialing', 'active'] &&\n                !hasValidPaidSubscription(existing()) &&\n                !hasValidTrialAccess(existing())"),
+    rulesText.includes("inc.subscriptionStatus == 'expired' && ex.subscriptionStatus in ['suspended', 'pending_payment', 'trialing', 'active']") &&
+      rulesText.includes("hasValidPaidSubscription(ex) == (inc.subscriptionStatus == 'active')") &&
+      rulesText.includes("hasValidTrialAccess(ex) == (inc.subscriptionStatus == 'trialing')"),
     "يجب منع تحويل أي اشتراك مدفوع صالح أو تجربة صالحة إلى expired في قواعد Firestore"
   );
 });
@@ -967,4 +996,555 @@ runTest("توافق الحساب المدفوع القديم (activeUntil == nul
   );
 });
 
-console.log(`\nاكتملت جميع اختبارات الأمان والاشتراكات وخطة Spark بنجاح (${passed}/${passed}).`);
+runTest("منع تكرار طلبات التفعيل والتجديد وحزم الأنواع الإضافية: أقفال مستقلة، fail-closed، التوافق مع الطلبات القديمة، والتحقق الثابت", () => {
+  const makeReq = (overrides: Partial<ActivationRequestDoc>): ActivationRequestDoc => ({
+    id: "req_1",
+    tenantId: "u1",
+    ownerUid: "u1",
+    email: "w@workshop.jo",
+    workshopName: "ورشة",
+    phone: "0790000001",
+    planId: "pro",
+    billingCycle: "monthly",
+    cliqNote: "",
+    status: "pending",
+    reviewedBy: "",
+    createdAt: Timestamp.now(),
+    updatedAt: Timestamp.now(),
+    ...overrides,
+  });
+
+  // 1. مستخدم بدون طلبات معلقة وفي حالة ready -> كلا القفلين مفتوحان
+  const openState = evaluatePendingRequestLocks(
+    makeTenant({ subscriptionStatus: "active", planId: "business" }),
+    [],
+    "ready"
+  );
+  assert.equal(openState.subLocked, false);
+  assert.equal(openState.addonLocked, false);
+
+  // 2. طلب اشتراك معلّق يقفل الاشتراك فقط ولا يقفل طلب حزمة الأنواع الإضافية (قفلان مستقلان!)
+  const subOnlyLocked = evaluatePendingRequestLocks(
+    makeTenant({
+      subscriptionStatus: "active",
+      planId: "business",
+      pendingSubRequestId: "req_sub_1",
+    }),
+    [makeReq({ id: "req_sub_1", status: "pending" })],
+    "ready"
+  );
+  assert.equal(subOnlyLocked.subLocked, true);
+  assert.equal(subOnlyLocked.addonLocked, false, "طلب الاشتراك المعلّق يجب ألا يعطّل طلب حزمة الأنواع الإضافية");
+  assert.equal(subOnlyLocked.activePendingSub?.id, "req_sub_1");
+
+  // 3. طلب حزمة أنواع إضافية معلّق يقفل الحزمة فقط ولا يقفل طلب الاشتراك
+  const addonOnlyLocked = evaluatePendingRequestLocks(
+    makeTenant({
+      subscriptionStatus: "active",
+      planId: "business",
+      pendingAddonRequestId: "addon_1",
+    }),
+    [makeReq({ id: "addon_1", requestType: "extra_types_addon", status: "pending" })],
+    "ready"
+  );
+  assert.equal(addonOnlyLocked.addonLocked, true);
+  assert.equal(addonOnlyLocked.subLocked, false, "طلب الحزمة الإضافية المعلّق يجب ألا يعطّل طلب الاشتراك");
+  assert.equal(addonOnlyLocked.activePendingAddon?.id, "addon_1");
+
+  // 4. فشل التحميل (error) أو جاري التحميل (loading) -> fail-closed يقفل النوعين احترازياً
+  const errState = evaluatePendingRequestLocks(
+    makeTenant({ subscriptionStatus: "trialing" }),
+    [],
+    "error"
+  );
+  assert.equal(errState.subLocked, true);
+  assert.equal(errState.addonLocked, true);
+  assert.equal(errState.hasLoadError, true);
+
+  const loadingState = evaluatePendingRequestLocks(
+    makeTenant({ subscriptionStatus: "trialing" }),
+    [],
+    "loading"
+  );
+  assert.equal(loadingState.subLocked, true);
+  assert.equal(loadingState.addonLocked, true);
+
+  // 5. حالة legacy: مستأجر بحالة pending_payment بلا pendingSubRequestId -> يقفل الاشتراك احترازياً
+  const legacyPendingPayment = evaluatePendingRequestLocks(
+    makeTenant({ subscriptionStatus: "pending_payment", pendingSubRequestId: "" }),
+    [],
+    "ready"
+  );
+  assert.equal(legacyPendingPayment.subLocked, true);
+
+  // 6. حالة legacy: وجود طلب pending في القائمة بدون مؤشر على المستأجر -> يكتشفه ويقفل النوع المطابق فقط
+  const legacyUnlinkedSub = evaluatePendingRequestLocks(
+    makeTenant({ subscriptionStatus: "active", planId: "business" }),
+    [makeReq({ id: "req_old_legacy", status: "pending" })],
+    "ready"
+  );
+  assert.equal(legacyUnlinkedSub.subLocked, true);
+  assert.equal(legacyUnlinkedSub.legacyUnlinkedSub?.id, "req_old_legacy");
+  assert.equal(legacyUnlinkedSub.addonLocked, false);
+
+  // 7. بعد موافقة/رفض الطلب وفك القفل (أو انتهاء الطلب المشار إليه) -> يُفتح القفل من جديد
+  const afterResolved = evaluatePendingRequestLocks(
+    makeTenant({ subscriptionStatus: "active", planId: "pro", pendingSubRequestId: "" }),
+    [makeReq({ id: "req_done", status: "approved" })],
+    "ready"
+  );
+  assert.equal(afterResolved.subLocked, false);
+  assert.equal(afterResolved.addonLocked, false);
+
+  // 8. مؤشر مفقود (dangling pointer) يشير إلى مستند غير موجود في القائمة -> fail-closed يقفل احترازياً
+  const danglingPtr = evaluatePendingRequestLocks(
+    makeTenant({ subscriptionStatus: "active", pendingSubRequestId: "req_ghost" }),
+    [],
+    "ready"
+  );
+  assert.equal(danglingPtr.subLocked, true);
+
+  // 8b. حساب قديم غير مسوّى (requestLocksReconciled !== true) يقفل النوعين احترازياً حتى لو كانت القائمة فارغة والحالة active!
+  const unreconciledLegacy = evaluatePendingRequestLocks(
+    makeTenant({
+      subscriptionStatus: "active",
+      planId: "business",
+      requestLocksReconciled: false,
+    }),
+    [],
+    "ready"
+  );
+  assert.equal(unreconciledLegacy.needsLegacyReconciliation, true);
+  assert.equal(unreconciledLegacy.subLocked, true);
+  assert.equal(unreconciledLegacy.addonLocked, true);
+
+  // 9. التحقق الثابت من قواعد Firestore: بوابة تسوية البيانات القديمة، منع الحذف، مسار المؤشر اليتيم، وتشديد تحديث المالك
+  const rulesText = fs.readFileSync(path.resolve("firestore.rules"), "utf8");
+  for (const requiredRuleSnippet of [
+    "function pendingSubId(tenantData)",
+    "function pendingAddonId(tenantData)",
+    "function hasReconciledRequestLocks(tenantData)",
+    "function requestLocksReconciledUnchanged(inc, ex)",
+    "function canAcquireSubLock(tenantData)",
+    "function canAcquireAddonLock(tenantData)",
+    "function adminCanClearSubLock(inc, ex, tenantId)",
+    "function adminCanClearAddonLock(inc, ex, tenantId)",
+    "function adminReconcileSubLockValid(inc, ex, tenantId)",
+    "function adminReconcileAddonLockValid(inc, ex, tenantId)",
+    "hasReconciledRequestLocks(tenantData)",
+    "tenantData.subscriptionStatus != 'pending_payment'",
+    "pendingSubId(getAfter(/databases/$(database)/documents/tenants/$(request.auth.uid)).data) == requestId",
+    "pendingAddonId(getAfter(/databases/$(database)/documents/tenants/$(request.auth.uid)).data) == requestId",
+    "pendingSubId(getAfter(/databases/$(database)/documents/tenants/$(existing().tenantId)).data) == ''",
+    "pendingAddonId(getAfter(/databases/$(database)/documents/tenants/$(existing().tenantId)).data) == ''",
+    "!('pendingSubRequestId' in incoming())",
+    "!('pendingAddonRequestId' in incoming())",
+    "existing().status != 'pending'",
+    "incoming().planId != 'trial'",
+    "incoming().planId != 'owner_free'",
+  ]) {
+    assert.ok(
+      rulesText.includes(requiredRuleSnippet),
+      `قواعد Firestore يجب أن تحتوي شرط القفل الذري: ${requiredRuleSnippet}`
+    );
+  }
+
+  // 10. التحقق الثابت من src/saas/service.ts و SubscriptionModal.tsx و firebase-blueprint.json
+  const serviceText = fs.readFileSync(path.resolve("src/saas/service.ts"), "utf8");
+  assert.ok(serviceText.includes("export async function fetchMyActivationRequestsStrict"));
+  assert.ok(serviceText.includes("export async function bindLegacyPendingLockIfNeeded"));
+  assert.ok(serviceText.includes("export async function updatePendingActivationRequest"));
+  assert.ok(serviceText.includes("export async function adminReviewActivationRequestWithDb"));
+  assert.ok(serviceText.includes("export async function adminClearOrphanedRequestLockWithDb"));
+  assert.ok(serviceText.includes("export async function adminReconcileTenantRequestLocksWithDb"));
+  const submitBlock = serviceText.slice(
+    serviceText.indexOf("export async function submitActivationRequest"),
+    serviceText.indexOf("async function writeAuditLog")
+  );
+  assert.ok(submitBlock.includes("fetchMyActivationRequestsStrict(user.uid)"));
+  assert.ok(submitBlock.includes("tenant.requestLocksReconciled !== true"));
+  assert.ok(submitBlock.includes("pendingSubRequestId: reqId"));
+  assert.ok(submitBlock.includes("pendingAddonRequestId: reqId"));
+
+  const reviewBlock = serviceText.slice(
+    serviceText.indexOf("export async function adminReviewActivationRequest"),
+    serviceText.indexOf("export async function adminSavePlan")
+  );
+  assert.ok(reviewBlock.includes("prevTenant.pendingSubRequestId === req.id"));
+  assert.ok(reviewBlock.includes("prevTenant.pendingAddonRequestId === req.id"));
+  assert.ok(reviewBlock.includes("hasOtherActiveLockedSub"));
+  assert.ok(reviewBlock.includes("canExitPendingPayment"));
+  assert.ok(reviewBlock.includes('pendingSubRequestId: ""'));
+  assert.ok(reviewBlock.includes('pendingAddonRequestId: ""'));
+  assert.equal(reviewBlock.includes("serverNowMs"), false);
+  assert.equal(reviewBlock.includes("Date.now"), false);
+
+  const modalText = fs.readFileSync(path.resolve("src/saas/SubscriptionModal.tsx"), "utf8");
+  assert.ok(modalText.includes("subInFlightRef"));
+  assert.ok(modalText.includes("addonInFlightRef"));
+  assert.ok(modalText.includes("evaluatePendingRequestLocks"));
+  assert.ok(modalText.includes("updatePendingActivationRequest"));
+
+  const blueprintText = fs.readFileSync(path.resolve("firebase-blueprint.json"), "utf8");
+  assert.ok(blueprintText.includes('"pendingSubRequestId"'));
+  assert.ok(blueprintText.includes('"pendingAddonRequestId"'));
+  assert.ok(blueprintText.includes('"requestLocksReconciled"'));
+});
+
+runTest("جاهزية تسوية الحسابات القديمة (Legacy Migration Engine): الجرد القرائي، Dry Run، حماية المؤشر الحي، حجب المكرر، والتحقق البعدي وJSON", () => {
+  const mkReq = (overrides: Partial<ActivationRequestDoc>): ActivationRequestDoc => ({
+    id: "req_x",
+    tenantId: "t1",
+    ownerUid: "t1",
+    email: "t1@workshop.jo",
+    workshopName: "ورشة",
+    phone: "0790000001",
+    planId: "pro",
+    billingCycle: "monthly",
+    cliqNote: "حوالة",
+    status: "pending",
+    reviewedBy: "",
+    createdAt: Timestamp.now(),
+    updatedAt: Timestamp.now(),
+    ...overrides,
+  });
+
+  // 1) حساب قديم بلا طلبات معلقة -> safe_reconcile
+  const tZero = makeTenant({ ownerUid: "t_zero", email: "zero@w.jo", requestLocksReconciled: false });
+  // 2) حساب قديم بطلب اشتراك واحد -> safe_reconcile ويربط المؤشر
+  const tOneSub = makeTenant({ ownerUid: "t_one_sub", email: "sub@w.jo", requestLocksReconciled: false });
+  const rOneSub = mkReq({ id: "req_sub_1", tenantId: "t_one_sub", ownerUid: "t_one_sub", email: "sub@w.jo" });
+  // 3) حساب قديم بطلب إضافة واحد -> safe_reconcile ويربط مؤشر الإضافة فقط
+  const tOneAddon = makeTenant({
+    ownerUid: "t_one_addon",
+    email: "addon@w.jo",
+    planId: "business",
+    subscriptionStatus: "active",
+    requestLocksReconciled: false,
+  });
+  const rOneAddon = mkReq({
+    id: "req_addon_1",
+    tenantId: "t_one_addon",
+    ownerUid: "t_one_addon",
+    email: "addon@w.jo",
+    requestType: "extra_types_addon",
+    extraTypesCount: 5,
+  });
+  // 4) حساب لديه طلبات مكررة -> manual_review_blocked
+  const tDup = makeTenant({ ownerUid: "t_dup", email: "dup@w.jo", requestLocksReconciled: false });
+  const rDup1 = mkReq({ id: "req_dup_1", tenantId: "t_dup", ownerUid: "t_dup", email: "dup@w.jo" });
+  const rDup2 = mkReq({ id: "req_dup_2", tenantId: "t_dup", ownerUid: "t_dup", email: "dup@w.jo" });
+  // 5) حساب pending_payment عالق بلا طلب حي -> manual_review_blocked مع خيار معالجة صريح
+  const tStalePP = makeTenant({
+    ownerUid: "t_stale_pp",
+    email: "pp@w.jo",
+    subscriptionStatus: "pending_payment",
+    requestLocksReconciled: false,
+  });
+  // 6) حساب مسوّى بمؤشر يتيم -> needs_orphan_clear_only
+  const tOrphan = makeTenant({
+    ownerUid: "t_orphan",
+    email: "orphan@w.jo",
+    requestLocksReconciled: true,
+    pendingSubRequestId: "req_deleted_doc",
+  });
+  // 7) حساب بمؤشر حي -> لا يُمسّ مؤشره إطلاقاً
+  const tLive = makeTenant({
+    ownerUid: "t_live",
+    email: "live@w.jo",
+    requestLocksReconciled: false,
+    pendingSubRequestId: "req_live_1",
+  });
+  const rLive = mkReq({ id: "req_live_1", tenantId: "t_live", ownerUid: "t_live", email: "live@w.jo" });
+  // 8) حساب نظيف ومسوّى بالكامل -> already_clean
+  const tClean = makeTenant({ ownerUid: "t_clean", email: "clean@w.jo", requestLocksReconciled: true });
+
+  const inv = buildMigrationInventory(
+    [tZero, tOneSub, tOneAddon, tDup, tStalePP, tOrphan, tLive, tClean],
+    [rOneSub, rOneAddon, rDup1, rDup2, rLive]
+  );
+
+  assert.equal(inv.summary.totalTenants, 8);
+  assert.equal(inv.summary.unreconciledCount, 6);
+  assert.equal(inv.summary.reconciledCount, 2);
+  assert.equal(inv.summary.pendingSubRequestCount, 4);
+  assert.equal(inv.summary.pendingAddonRequestCount, 1);
+  assert.equal(inv.summary.missingPointerTenantsCount, 3); // tOneSub, tOneAddon, tDup
+  assert.equal(inv.summary.orphanedPointerTenantsCount, 1); // tOrphan
+  assert.equal(inv.summary.duplicatePendingTenantsCount, 1); // tDup
+  assert.equal(inv.summary.pendingPaymentAttentionCount, 1); // tStalePP
+  assert.equal(inv.summary.safeReconcileCount, 4); // tZero, tOneSub, tOneAddon, tLive
+  assert.equal(inv.summary.needsOrphanClearOnlyCount, 1); // tOrphan
+  assert.equal(inv.summary.manualReviewBlockedCount, 2); // tDup, tStalePP
+  assert.equal(inv.summary.alreadyCleanCount, 1); // tClean
+
+  // معاينة Dry Run لحساب طلب الاشتراك الواحد
+  const planOneSub = buildTenantReconciliationPlan(inv.byTenantId["t_one_sub"]);
+  assert.equal(planOneSub.canExecute, true);
+  assert.equal(planOneSub.expectedRuleBranch, "A4");
+  assert.equal(planOneSub.targetSubRequestId, "req_sub_1");
+  assert.equal(planOneSub.targetAddonRequestId, undefined);
+  assert.equal(planOneSub.touchesLivePointer, false);
+
+  // معاينة Dry Run لحساب المؤشر الحي -> يبقي المؤشر الحي دون تعديل (targetSubRequestId == undefined)
+  const planLive = buildTenantReconciliationPlan(inv.byTenantId["t_live"]);
+  assert.equal(planLive.canExecute, true);
+  assert.equal(planLive.targetSubRequestId, undefined);
+  assert.equal(planLive.touchesLivePointer, false);
+  // ومحاولة بناء خطة تحرير مؤشر يتيم على مؤشر حي -> مرفوضة!
+  const clearLivePlan = buildOrphanClearDryRunPlan(inv.byTenantId["t_live"], "subscription");
+  assert.equal(clearLivePlan.canExecute, false);
+  assert.equal(clearLivePlan.actionType, "blocked");
+  assert.equal(clearLivePlan.touchesLivePointer, true);
+
+  // حساب الطلبات المكررة -> محجوب كلياً من الفردي ومن الدفعات
+  const planDup = buildTenantReconciliationPlan(inv.byTenantId["t_dup"]);
+  assert.equal(planDup.canExecute, false);
+  assert.equal(planDup.actionType, "blocked");
+  const badBatch = buildBatchReconciliationDryRun([inv.byTenantId["t_zero"], inv.byTenantId["t_dup"]]);
+  assert.equal(badBatch.valid, false);
+  assert.equal(badBatch.blockedPlans.length, 1);
+
+  // حساب pending_payment العالق -> محجوب من A4، ومعاينته لمعالجة الحالة العالقة تشير لفرع A2
+  const planPPBlocked = buildTenantReconciliationPlan(inv.byTenantId["t_stale_pp"]);
+  assert.equal(planPPBlocked.canExecute, false);
+  const planPPResolve = buildStalePendingPaymentDryRunPlan(inv.byTenantId["t_stale_pp"]);
+  assert.equal(planPPResolve.canExecute, true);
+  assert.equal(planPPResolve.expectedRuleBranch, "A2");
+
+  // معاينة تحرير المؤشر اليتيم لحساب t_orphan -> مسموح عبر فرع A2
+  const planOrphan = buildOrphanClearDryRunPlan(inv.byTenantId["t_orphan"], "subscription");
+  assert.equal(planOrphan.canExecute, true);
+  assert.equal(planOrphan.expectedRuleBranch, "A2");
+  assert.equal(planOrphan.targetSubRequestId, "");
+
+  // حد الدفعة الصارم = 10 حسابات (11 حساب مرفوض!)
+  assert.equal(MAX_MIGRATION_BATCH_SIZE, 10);
+  const elevenItems = Array.from({ length: 11 }, (_, i) =>
+    analyzeTenantMigration(
+      makeTenant({ ownerUid: `u_${i}`, email: `u_${i}@w.jo`, requestLocksReconciled: false }),
+      []
+    )
+  );
+  const batch11 = buildBatchReconciliationDryRun(elevenItems);
+  assert.equal(batch11.valid, false);
+  assert.equal(batch11.exceededLimit, true);
+
+  // التحقق البعدي النقي
+  const vOk = verifyReconciledTenantSnapshot(
+    makeTenant({ ownerUid: "t_one_sub", requestLocksReconciled: true, pendingSubRequestId: "req_sub_1" }),
+    [rOneSub],
+    { auditLogId: "log_123", auditLogExists: true }
+  );
+  assert.equal(vOk.verified, true);
+  assert.equal(vOk.remainingIssues.length, 0);
+
+  const vBad = verifyReconciledTenantSnapshot(
+    makeTenant({ ownerUid: "t_one_sub", requestLocksReconciled: true, pendingSubRequestId: "" }),
+    [rOneSub],
+    { auditLogId: "log_missing", auditLogExists: false }
+  );
+  assert.equal(vBad.verified, false);
+  assert.ok(vBad.remainingIssues.length >= 2);
+
+  // فحص قابلية إعادة المحاولة: أخطاء الأمان والمؤشرات الحية محظورة من الإعادة!
+  for (const nonRetryCode of [
+    "MANUAL_REVIEW_BLOCKED",
+    "DUPLICATE_PENDING_REQUESTS",
+    "LIVE_POINTER_PROTECTED",
+    "PENDING_PAYMENT_REQUIRES_RESOLUTION",
+    "STALE_DRY_RUN_PLAN",
+    "INVALID_TARGET_REQUEST",
+    "PERMISSION_DENIED",
+    "BATCH_LIMIT_EXCEEDED",
+  ] as const) {
+    assert.equal(isRetryableMigrationErrorCode(nonRetryCode), false, `${nonRetryCode} يجب أن يكون غير قابل للإعادة`);
+  }
+  assert.equal(isRetryableMigrationErrorCode("TRANSACTION_FAILED"), true);
+
+  // تصدير JSON
+  const jsonStr = buildMigrationReportJson(inv);
+  const parsed = JSON.parse(jsonStr);
+  assert.equal(parsed.schemaVersion, "shubbaki-legacy-migration-report-v1");
+  assert.equal(parsed.maxBatchSize, 10);
+  assert.equal(parsed.summary.totalTenants, 8);
+  assert.equal(parsed.items.length, 8);
+
+  // التحقق الثابت من واجهة AdminPanel.tsx و service.ts لضوابط الأمان وSpark
+  const adminPanelText = fs.readFileSync(path.resolve("src/saas/AdminPanel.tsx"), "utf8");
+  assert.ok(adminPanelText.includes('"migration"'), "يجب وجود تبويب تسوية الحسابات في AdminPanel");
+  assert.ok(adminPanelText.includes("dryRunConfirmed"), "يجب وجود تأكيد إداري صريح قبل التنفيذ");
+  assert.ok(adminPanelText.includes("handleRequestStopBatch"), "يجب وجود زر إيقاف الدفعة");
+  assert.ok(adminPanelText.includes("handlePreviewRetryFailedOnly"), "يجب وجود زر إعادة محاولة الفاشل فقط");
+  assert.ok(adminPanelText.includes("handleExportMigrationReportJson"), "يجب وجود تصدير JSON");
+  assert.equal(adminPanelText.includes("window.confirm"), false, "يُمنع استخدام window.confirm في iFrame");
+  assert.equal(adminPanelText.includes("window.alert"), false, "يُمنع استخدام window.alert في iFrame");
+
+  const serviceText = fs.readFileSync(path.resolve("src/saas/service.ts"), "utf8");
+  assert.ok(serviceText.includes("export async function verifyTenantReconciliationWithDb"));
+  assert.ok(serviceText.includes("export async function adminResolveStalePendingPaymentWithDb"));
+  assert.ok(serviceText.includes("LIVE_POINTER_PROTECTED"));
+  assert.ok(serviceText.includes("DUPLICATE_PENDING_REQUESTS"));
+});
+
+async function runAsyncMigrationTests() {
+  // اختبار منفّذ الدفعات الآمن: حد الـ 10، الإيقاف في المنتصف، منع manual_review_blocked، وإعادة محاولة الفاشل فقط
+  const mkPlan = (id: string, blocked = false) => {
+    const t = makeTenant({ ownerUid: id, email: `${id}@w.jo`, requestLocksReconciled: false });
+    const reqs: ActivationRequestDoc[] = blocked
+      ? [
+          {
+            id: `${id}_r1`,
+            tenantId: id,
+            ownerUid: id,
+            email: t.email,
+            workshopName: "ورشة",
+            phone: "",
+            planId: "pro",
+            billingCycle: "monthly",
+            cliqNote: "",
+            status: "pending",
+            reviewedBy: "",
+            createdAt: Timestamp.now(),
+            updatedAt: Timestamp.now(),
+          },
+          {
+            id: `${id}_r2`,
+            tenantId: id,
+            ownerUid: id,
+            email: t.email,
+            workshopName: "ورشة",
+            phone: "",
+            planId: "pro",
+            billingCycle: "monthly",
+            cliqNote: "",
+            status: "pending",
+            reviewedBy: "",
+            createdAt: Timestamp.now(),
+            updatedAt: Timestamp.now(),
+          },
+        ]
+      : [];
+    return buildTenantReconciliationPlan(analyzeTenantMigration(t, reqs));
+  };
+
+  // 1) رفض 11 حساباً بـ BATCH_LIMIT_EXCEEDED
+  let exceededErr: unknown = null;
+  try {
+    await runSafeMigrationBatch({
+      plans: Array.from({ length: 11 }, (_, i) => mkPlan(`cap_${i}`)),
+      executeOne: async () => {
+        throw new Error("should never run");
+      },
+    });
+  } catch (e) {
+    exceededErr = e;
+  }
+  assert.ok(exceededErr instanceof MigrationOperationError);
+  assert.equal(exceededErr.code, "BATCH_LIMIT_EXCEEDED");
+
+  // 2) إيقاف الدفعة في المنتصف: يكمل العنصر الجاري ويوقف ما بعده دون البدء فيه
+  let stopNow = false;
+  const executedOrder: string[] = [];
+  const stopBatch = await runSafeMigrationBatch({
+    plans: [mkPlan("s1"), mkPlan("s2"), mkPlan("s3"), mkPlan("s4")],
+    shouldStop: () => stopNow,
+    executeOne: async (p) => {
+      executedOrder.push(p.tenantId);
+      if (p.tenantId === "s2") stopNow = true;
+      return {
+        tenantId: p.tenantId,
+        workshopName: p.workshopName,
+        email: p.email,
+        status: "succeeded",
+        actionType: "reconcile",
+        auditLogId: `log_${p.tenantId}`,
+        beforeState: "{}",
+        afterState: "{}",
+        message: "ok",
+        errorCode: null,
+        retryable: false,
+        verification: null,
+        executedAtIso: new Date().toISOString(),
+      };
+    },
+  });
+  assert.deepEqual(executedOrder, ["s1", "s2"]);
+  assert.equal(stopBatch.stoppedByAdmin, true);
+  assert.equal(stopBatch.succeededCount, 2);
+  assert.equal(stopBatch.stoppedCount, 2);
+
+  // 3) منع manual_review_blocked + إعادة محاولة الفاشل القابل للإعادة فقط (دون succeeded/skipped ودون LIVE_POINTER_PROTECTED)
+  const mixedPlans = [
+    mkPlan("m_ok"),
+    mkPlan("m_skip"),
+    mkPlan("m_blocked", true),
+    mkPlan("m_transient"),
+    mkPlan("m_live_err"),
+  ];
+  const mixedBatch = await runSafeMigrationBatch({
+    plans: mixedPlans,
+    executeOne: async (p) => {
+      if (p.tenantId === "m_blocked") {
+        throw new Error("manual_review_blocked must never reach executeOne");
+      }
+      if (p.tenantId === "m_transient") {
+        throw new MigrationOperationError("TRANSACTION_FAILED", "فشل مؤقت", true);
+      }
+      if (p.tenantId === "m_live_err") {
+        throw new MigrationOperationError("LIVE_POINTER_PROTECTED", "مؤشر حي محمي", false);
+      }
+      return {
+        tenantId: p.tenantId,
+        workshopName: p.workshopName,
+        email: p.email,
+        status: p.tenantId === "m_skip" ? "skipped" : "succeeded",
+        actionType: p.tenantId === "m_skip" ? "noop" : "reconcile",
+        auditLogId: p.tenantId === "m_skip" ? null : `log_${p.tenantId}`,
+        beforeState: "{}",
+        afterState: "{}",
+        message: "done",
+        errorCode: null,
+        retryable: false,
+        verification: null,
+        executedAtIso: new Date().toISOString(),
+      };
+    },
+  });
+
+  assert.equal(mixedBatch.succeededCount, 1);
+  assert.equal(mixedBatch.skippedCount, 2); // m_skip + m_blocked
+  assert.equal(mixedBatch.failedCount, 2); // m_transient + m_live_err
+
+  const freshInv = buildMigrationInventory(
+    [
+      makeTenant({ ownerUid: "m_ok", email: "m_ok@w.jo", requestLocksReconciled: true }),
+      makeTenant({ ownerUid: "m_skip", email: "m_skip@w.jo", requestLocksReconciled: true }),
+      makeTenant({ ownerUid: "m_blocked", email: "m_blocked@w.jo", requestLocksReconciled: false }),
+      makeTenant({ ownerUid: "m_transient", email: "m_transient@w.jo", requestLocksReconciled: false }),
+      makeTenant({ ownerUid: "m_live_err", email: "m_live_err@w.jo", requestLocksReconciled: false }),
+    ],
+    []
+  );
+  const retrySelection = selectRetryableFailedPlans(mixedBatch.results, freshInv);
+  assert.deepEqual(
+    retrySelection.retryPlans.map((p) => p.tenantId),
+    ["m_transient"],
+    "إعادة المحاولة يجب أن تشمل الفاشل القابل للإعادة فقط دون succeeded أو skipped أو الأخطاء المحمية"
+  );
+  assert.deepEqual(
+    retrySelection.blockedFromRetry.map((r) => r.tenantId),
+    ["m_live_err"],
+    "LIVE_POINTER_PROTECTED يجب أن يُمنع من إعادة المحاولة"
+  );
+  assert.equal(retrySelection.preservedResults.length, 3); // m_ok, m_skip, m_blocked
+
+  passed++;
+  console.log("✓ اختبارات منفّذ الدفعات الآمن (حد 10، إيقاف الدفعة، منع manual_review_blocked، إعادة محاولة الفاشل فقط)");
+  console.log(`\nاكتملت جميع اختبارات الأمان والاشتراكات وخطة Spark بنجاح (${passed}/${passed}).`);
+}
+
+runAsyncMigrationTests().catch((err) => {
+  console.error("فشل اختبار محرك تسوية الحسابات القديمة:", err);
+  process.exit(1);
+});

@@ -29,6 +29,7 @@ import {
   setDoc,
   updateDoc,
   where,
+  type Firestore,
 } from "firebase/firestore";
 import firebaseConfig from "../../firebase-applet-config.json";
 import { BUILTIN_TYPE_NAMES } from "../engine/calc";
@@ -63,6 +64,15 @@ import type {
   SubscriptionPlan,
   TenantAccount,
 } from "./types";
+import {
+  MigrationOperationError,
+  verifyReconciledTenantSnapshot,
+} from "./migration";
+import type {
+  MigrationVerificationResult,
+  TenantMigrationDryRunPlan,
+  TenantMigrationExecutionResult,
+} from "./migration";
 
 // ذاكرة مؤقتة خفيفة داخل الجلسة لتقليل قراءات Firestore على خطة Spark المجانية
 let cachedPlatformConfig: { data: PlatformConfig; fetchedAt: number } | null = null;
@@ -111,6 +121,18 @@ function summarizeTenantState(t: Partial<TenantAccount>): string {
     activeUntil: untilMs ? new Date(untilMs).toISOString().slice(0, 10) : null,
   };
   return sanitizeStr(JSON.stringify(summary), BLUEPRINT_LIMITS.stateSnapMax);
+}
+
+/** لقطة مختصرة ودقيقة لحالة أقفال التسوية في سجل التدقيق (beforeState / afterState) */
+export function summarizeTenantLockState(t: Partial<TenantAccount>): string {
+  const snap = {
+    status: t.subscriptionStatus || "",
+    planId: t.planId || "",
+    reconciled: t.requestLocksReconciled === true,
+    subPtr: (t.pendingSubRequestId || "").trim(),
+    addonPtr: (t.pendingAddonRequestId || "").trim(),
+  };
+  return sanitizeStr(JSON.stringify(snap), BLUEPRINT_LIMITS.stateSnapMax);
 }
 
 function isFirestorePermissionDenied(err: unknown): boolean {
@@ -236,6 +258,7 @@ export async function ensureTenantAndDefaults(
           adminNote: "حساب مالك المنصة - مجاني دائم",
           projectCount: 0,
           extraCustomTypesQuota: 0,
+          requestLocksReconciled: true,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         }
@@ -253,6 +276,7 @@ export async function ensureTenantAndDefaults(
           adminNote: "",
           projectCount: 0,
           extraCustomTypesQuota: 0,
+          requestLocksReconciled: true,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         };
@@ -452,15 +476,103 @@ export async function fetchTenantProjects(uid: string): Promise<SavedProject[]> 
   }
 }
 
-export async function fetchMyActivationRequests(uid: string): Promise<ActivationRequestDoc[]> {
+/**
+ * جلب طلبات التفعيل الخاصة بالمستخدم بنهج صارم (fail-closed):
+ * يرمي خطأ عند فشل الاستعلام بدلاً من إرجاع قائمة فارغة حتى لا يُسمح بإنشاء طلب مكرر عند انقطاع الشبكة.
+ */
+export async function fetchMyActivationRequestsStrict(
+  uid: string
+): Promise<ActivationRequestDoc[]> {
+  const path = "activation_requests";
   try {
     const q = query(collection(db, "activation_requests"), where("ownerUid", "==", uid));
     const snap = await getDocs(q);
     return snap.docs
       .map((d) => ({ id: d.id, ...(d.data() as Omit<ActivationRequestDoc, "id">) }))
       .sort((a, b) => (tsToMs(b.createdAt) || 0) - (tsToMs(a.createdAt) || 0));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function fetchMyActivationRequests(uid: string): Promise<ActivationRequestDoc[]> {
+  try {
+    return await fetchMyActivationRequestsStrict(uid);
   } catch {
     return [];
+  }
+}
+
+/**
+ * ربط رتيب آمن لطلب قديم معلّق (legacy pending request) غير مرتبط بمؤشر قفل على مستند المستأجر.
+ * تعمل القاعدة بشكل أحادي الاتجاه فقط (لا تمسح ولا تستبدل مؤشراً موجوداً).
+ */
+export async function bindLegacyPendingLockIfNeeded(
+  uid: string,
+  reqType: ActivationRequestType,
+  legacyReqId: string
+): Promise<void> {
+  const cleanId = sanitizeStr(legacyReqId, BLUEPRINT_LIMITS.idMax);
+  if (!cleanId) return;
+  try {
+    await updateDoc(
+      doc(db, "tenants", uid),
+      reqType === "extra_types_addon"
+        ? { pendingAddonRequestId: cleanId, updatedAt: serverTimestamp() }
+        : { pendingSubRequestId: cleanId, updatedAt: serverTimestamp() }
+    );
+  } catch {
+    // تجاهل آمن إذا كان المؤشر مربوطاً بالفعل أو تم البتّ في الطلب للتو
+  }
+}
+
+/**
+ * تحديث مرجع حوالة كليك أو بيانات التواصل على طلب تفعيل معلّق موجود بالفعل دون إنشاء طلب جديد مكرر.
+ */
+export async function updatePendingActivationRequest(
+  user: User,
+  requestId: string,
+  patch: {
+    cliqNote?: string;
+    phone?: string;
+    planId?: string;
+    billingCycle?: BillingCycle;
+  }
+): Promise<void> {
+  if (!user.emailVerified) {
+    throw new Error("يجب توثيق البريد الإلكتروني أولاً.");
+  }
+  const cleanId = sanitizeStr(requestId, BLUEPRINT_LIMITS.idMax);
+  if (!cleanId) throw new Error("معرّف الطلب غير صالح.");
+
+  const path = `activation_requests/${cleanId}`;
+  const updatePayload: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  if (patch.cliqNote !== undefined) {
+    updatePayload.cliqNote = sanitizeStr(patch.cliqNote, BLUEPRINT_LIMITS.noteMax);
+  }
+  if (patch.phone !== undefined) {
+    updatePayload.phone = sanitizeStr(patch.phone, BLUEPRINT_LIMITS.phoneMax);
+  }
+  if (patch.planId !== undefined) {
+    const nextPlanId = sanitizeStr(patch.planId, BLUEPRINT_LIMITS.planIdMax) || "starter";
+    if (nextPlanId === "trial" || nextPlanId === "owner_free") {
+      throw new Error("لا يمكن اختيار هذه الباقة لطلب التفعيل المدفوع.");
+    }
+    updatePayload.planId = nextPlanId;
+  }
+  if (patch.billingCycle !== undefined) {
+    updatePayload.billingCycle = patch.billingCycle;
+  }
+
+  try {
+    await updateDoc(doc(db, "activation_requests", cleanId), updatePayload);
+  } catch (err) {
+    if (isFirestorePermissionDenied(err)) {
+      throw new Error("تعذر تحديث الطلب؛ قد يكون قد تمت مراجعته بالفعل. اضغط «تحديث حالة الحساب».");
+    }
+    handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
 
@@ -741,9 +853,10 @@ export async function updateTenantProfile(
 }
 
 /**
- * تقديم طلب دفع يدوي عبر CliQ:
- * - لاشتراك جديد/تجديد: ينشئ الطلب بحالة pending ويحوّل حالة الحساب إلى pending_payment (دون تفعيل الاشتراك)
- * - لحزمة أنواع إضافية (خاصة بباقة الورش والمصانع الفعالة فقط): ينشئ الطلب بحالة pending دون إيقاف الاشتراك الفعال
+ * تقديم طلب دفع يدوي عبر CliQ مع منع التكرار الذري على مستوى المعاملة وقواعد Firestore:
+ * - لاشتراك جديد/تجديد: يربط الطلب بمؤشر tenants/{uid}.pendingSubRequestId ذرياً (ويحوّل trialing/expired إلى pending_payment)
+ * - لحزمة أنواع إضافية: يربط الطلب بمؤشر tenants/{uid}.pendingAddonRequestId المستقل ذرياً دون إيقاف الاشتراك الفعّال
+ * - يتعامل بنهج fail-closed مع الطلبات المعلّقة القديمة غير المرتبطة بمؤشر (legacy pending requests) ويرفض إنشاء طلب مكرر.
  */
 export async function submitActivationRequest(
   user: User,
@@ -764,6 +877,33 @@ export async function submitActivationRequest(
 
   const reqType: ActivationRequestType =
     params.requestType === "extra_types_addon" ? "extra_types_addon" : "subscription";
+
+  // فحص استباقي صارم (fail-closed) لاكتشاف أي طلب قديم معلّق (legacy) من نفس النوع قبل بدء المعاملة
+  let existingRequests: ActivationRequestDoc[];
+  try {
+    existingRequests = await fetchMyActivationRequestsStrict(user.uid);
+  } catch {
+    throw new Error(
+      "تعذر التحقق من طلباتك المعلّقة حالياً بسبب مشكلة اتصال. يرجى تحديث حالة الحساب والمحاولة مرة أخرى."
+    );
+  }
+
+  const existingSameTypePending = existingRequests.find((r) =>
+    reqType === "extra_types_addon"
+      ? r.status === "pending" && r.requestType === "extra_types_addon"
+      : r.status === "pending" && r.requestType !== "extra_types_addon"
+  );
+
+  if (existingSameTypePending) {
+    // ربط رتيب آمن في حال كان الطلب قديماً غير مربوط بمؤشر بعد
+    await bindLegacyPendingLockIfNeeded(user.uid, reqType, existingSameTypePending.id);
+    throw new Error(
+      reqType === "extra_types_addon"
+        ? "لديك بالفعل طلب حزمة أنواع إضافية قيد المراجعة الإدارية. يرجى انتظار البتّ فيه قبل إرسال طلب جديد."
+        : "لديك بالفعل طلب اشتراك أو تجديد قيد المراجعة الإدارية. يمكنك تحديث ملاحظة حوالة كليك على الطلب الحالي بدلاً من إرسال طلب مكرر."
+    );
+  }
+
   const reqId = makeSafeDocId(reqType === "extra_types_addon" ? "addon" : "req");
   const path = `activation_requests/${reqId}`;
 
@@ -775,6 +915,42 @@ export async function submitActivationRequest(
         throw new Error("لم يتم العثور على بيانات الورشة.");
       }
       const tenant = tenantSnap.data() as TenantAccount;
+
+      if (tenant.subscriptionStatus === "suspended") {
+        throw new Error("حسابك موقوف حالياً من الإدارة؛ يرجى التواصل عبر واتساب لمراجعة الحساب.");
+      }
+
+      if (tenant.requestLocksReconciled !== true) {
+        throw new Error(
+          "يتطلب حسابك تسوية سريعة لطلبات التفعيل السابقة من الإدارة قبل إرسال طلب جديد. يرجى التواصل عبر واتساب."
+        );
+      }
+
+      if (reqType === "subscription") {
+        const curSubPtr = (tenant.pendingSubRequestId || "").trim();
+        if (curSubPtr) {
+          const prevReqSnap = await tx.get(doc(db, "activation_requests", curSubPtr));
+          if (!prevReqSnap.exists() || prevReqSnap.data()?.status === "pending") {
+            throw new Error(
+              "لديك بالفعل طلب اشتراك أو تجديد قيد المراجعة الإدارية. لا يمكن إرسال طلب آخر قبل البتّ فيه."
+            );
+          }
+        } else if (tenant.subscriptionStatus === "pending_payment") {
+          throw new Error(
+            "حسابك بانتظار مراجعة طلب دفع سابق. لا يمكن إرسال طلب مكرر قبل مراجعة الإدارة للطلب الحالي."
+          );
+        }
+      } else {
+        const curAddonPtr = (tenant.pendingAddonRequestId || "").trim();
+        if (curAddonPtr) {
+          const prevAddonSnap = await tx.get(doc(db, "activation_requests", curAddonPtr));
+          if (!prevAddonSnap.exists() || prevAddonSnap.data()?.status === "pending") {
+            throw new Error(
+              "لديك بالفعل طلب حزمة أنواع إضافية قيد المراجعة الإدارية. لا يمكن إرسال طلب آخر قبل البتّ فيه."
+            );
+          }
+        }
+      }
 
       let extraTypesCount = 0;
       let addonPriceJod = 0;
@@ -837,20 +1013,48 @@ export async function submitActivationRequest(
 
       tx.set(doc(db, "activation_requests", reqId), payload);
 
-      if (
-        reqType === "subscription" &&
-        (tenant.subscriptionStatus === "trialing" || tenant.subscriptionStatus === "expired")
+      if (reqType === "extra_types_addon") {
+        tx.update(tenantRef, {
+          pendingAddonRequestId: reqId,
+          updatedAt: serverTimestamp(),
+        });
+      } else if (
+        tenant.subscriptionStatus === "trialing" ||
+        tenant.subscriptionStatus === "expired"
       ) {
         tx.update(tenantRef, {
           subscriptionStatus: "pending_payment",
+          pendingSubRequestId: reqId,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.update(tenantRef, {
+          pendingSubRequestId: reqId,
           updatedAt: serverTimestamp(),
         });
       }
     });
     return reqId;
   } catch (err) {
-    if (err instanceof Error && (err.message.includes("متاح فقط") || err.message.includes("توثيق"))) {
+    if (
+      err instanceof Error &&
+      (err.message.includes("متاح فقط") ||
+        err.message.includes("توثيق") ||
+        err.message.includes("لديك بالفعل") ||
+        err.message.includes("بانتظار مراجعة") ||
+        err.message.includes("موقوف") ||
+        err.message.includes("الحد الأقصى") ||
+        err.message.includes("تعذر التحقق") ||
+        err.message.includes("تسوية"))
+    ) {
       throw err;
+    }
+    if (isFirestorePermissionDenied(err)) {
+      throw new Error(
+        reqType === "extra_types_addon"
+          ? "لا يمكن إرسال طلب حزمة جديد حالياً؛ قد يكون لديك طلب قيد المراجعة بالفعل أو اشتراكك غير فعّال."
+          : "لا يمكن إرسال طلب تفعيل جديد حالياً؛ يوجد طلب قيد المراجعة بالفعل على حسابك. اضغط «تحديث حالة الحساب»."
+      );
     }
     handleFirestoreError(err, OperationType.CREATE, path);
   }
@@ -1273,14 +1477,32 @@ export async function adminReviewActivationRequest(
   decision: "approved" | "rejected",
   durationDays: AllowedSubscriptionDays
 ): Promise<void> {
+  return adminReviewActivationRequestWithDb(db, adminUser, req, decision, durationDays);
+}
+
+/**
+ * النواة الذرية لمراجعة طلب تفعيل CliQ مع إمكانية تمرير نسخة Firestore (للاختبار الفعلي على المحاكي):
+ * - تنفّذ جميع قراءات المعاملة (tx.get) قبل أي كتابة (tx.update/tx.set).
+ * - عند رفض طلب قديم غير مربوط بمؤشر مع وجود طلب اشتراك أحدث مربوط بحالة pending:
+ *   لا تغيّر subscriptionStatus عن pending_payment ولا تمسح مؤشر الطلب الأحدث!
+ * - تفك القفل الذري فقط للطلب المطابق، وتحافظ على الذرية مع سجل audit_logs في المسارين الرئيسي وfallback.
+ */
+export async function adminReviewActivationRequestWithDb(
+  firestoreDb: Firestore,
+  adminUser: Pick<User, "uid" | "email">,
+  req: ActivationRequestDoc,
+  decision: "approved" | "rejected",
+  durationDays: AllowedSubscriptionDays
+): Promise<void> {
   const reqPath = `activation_requests/${req.id}`;
   const logId = makeSafeDocId("log");
 
   try {
-    await runTransaction(db, async (tx) => {
-      const reqRef = doc(db, "activation_requests", req.id);
-      const tenantRef = doc(db, "tenants", req.tenantId);
+    await runTransaction(firestoreDb, async (tx) => {
+      const reqRef = doc(firestoreDb, "activation_requests", req.id);
+      const tenantRef = doc(firestoreDb, "tenants", req.tenantId);
 
+      // المرحلة 1: جميع القراءات أولاً (Read-Before-Write)
       const [reqSnap, tenantSnap] = await Promise.all([tx.get(reqRef), tx.get(tenantRef)]);
       if (!reqSnap.exists()) {
         throw new Error("لم يتم العثور على طلب الدفع.");
@@ -1290,25 +1512,39 @@ export async function adminReviewActivationRequest(
         throw new Error("تمت معالجة هذا الطلب مسبقاً ولا يمكن تأكيده أو تغييره مرتين.");
       }
 
+      const prevTenant = tenantSnap.exists() ? (tenantSnap.data() as TenantAccount) : null;
+      const isExtraAddon = liveReq.requestType === "extra_types_addon";
+
+      let livePlan: SubscriptionPlan | null = null;
+      if (prevTenant && decision === "approved" && isExtraAddon && prevTenant.planId && prevTenant.planId !== "trial") {
+        const planSnap = await tx.get(doc(firestoreDb, "plans", prevTenant.planId));
+        livePlan = planSnap.exists() ? (planSnap.data() as SubscriptionPlan) : null;
+      }
+
+      // عند رفض طلب اشتراك مختلف عن المؤشر المربوط حالياً: نتحقق من الطلب المربوط قبل أي كتابة
+      let hasOtherActiveLockedSub = false;
+      if (prevTenant && decision === "rejected" && !isExtraAddon) {
+        const currentSubPtr = (prevTenant.pendingSubRequestId || "").trim();
+        if (currentSubPtr && currentSubPtr !== req.id) {
+          const lockedSubSnap = await tx.get(doc(firestoreDb, "activation_requests", currentSubPtr));
+          // نهج fail-closed: إذا كان الطلب المربوط مفقوداً أو ما زال pending، نُبقي الحالة pending_payment والمؤشر دون مساس
+          hasOtherActiveLockedSub =
+            !lockedSubSnap.exists() || lockedSubSnap.data()?.status === "pending";
+        }
+      }
+
+      // المرحلة 2: الكتابات الذرية (طلب التفعيل + المستأجر + سجل التدقيق)
       tx.update(reqRef, {
         status: decision,
         reviewedBy: adminUser.uid,
         updatedAt: serverTimestamp(),
       });
 
-      if (tenantSnap.exists()) {
-        const prevTenant = tenantSnap.data() as TenantAccount;
+      if (prevTenant) {
         const beforeState = summarizeTenantState(prevTenant);
 
         if (decision === "approved") {
-          const isExtraAddon = liveReq.requestType === "extra_types_addon";
-
           if (isExtraAddon) {
-            const planSnap =
-              prevTenant.planId && prevTenant.planId !== "trial"
-                ? await tx.get(doc(db, "plans", prevTenant.planId))
-                : null;
-            const livePlan = planSnap?.exists() ? (planSnap.data() as SubscriptionPlan) : null;
             const resolved = getPlanDefaultsById(livePlan || { id: prevTenant.planId });
             const baseMax = Math.max(0, Math.min(LAUNCH_MAX_CUSTOM_TYPES, resolved.maxCustomTypes));
             const curQuota =
@@ -1327,8 +1563,11 @@ export async function adminReviewActivationRequest(
             }
             const nextQuota = curQuota + addedCount;
 
+            const clearAddonLock = prevTenant.pendingAddonRequestId === req.id;
+
             tx.update(tenantRef, {
               extraCustomTypesQuota: nextQuota,
+              ...(clearAddonLock ? { pendingAddonRequestId: "" } : {}),
               adminNote: sanitizeStr(
                 `تأكيد دفع حزمة +${addedCount} أنواع مخصصة #${req.id.slice(-6)}`,
                 BLUEPRINT_LIMITS.adminNoteMax
@@ -1336,7 +1575,7 @@ export async function adminReviewActivationRequest(
               updatedAt: serverTimestamp(),
             });
 
-            tx.set(doc(db, "audit_logs", logId), {
+            tx.set(doc(firestoreDb, "audit_logs", logId), {
               actorUid: adminUser.uid,
               actorEmail: sanitizeStr((adminUser.email || "").toLowerCase(), BLUEPRINT_LIMITS.emailMax),
               action: "approve_extra_types_addon",
@@ -1358,6 +1597,8 @@ export async function adminReviewActivationRequest(
               throw new Error("لا يمكن اعتماد الاشتراك المدفوع على هذه الباقة.");
             }
 
+            const clearSubLock = prevTenant.pendingSubRequestId === req.id;
+
             tx.update(tenantRef, {
               subscriptionStatus: "active",
               planId: cleanPlan,
@@ -1365,6 +1606,7 @@ export async function adminReviewActivationRequest(
               subscriptionDays: durationDays,
               activeUntil: null,
               extraCustomTypesQuota: 0,
+              ...(clearSubLock ? { pendingSubRequestId: "" } : {}),
               adminNote: sanitizeStr(
                 `تأكيد دفع كليك #${req.id.slice(-6)} (${durationDays} يوم)`,
                 BLUEPRINT_LIMITS.adminNoteMax
@@ -1381,7 +1623,7 @@ export async function adminReviewActivationRequest(
               activeUntil: null,
             });
 
-            tx.set(doc(db, "audit_logs", logId), {
+            tx.set(doc(firestoreDb, "audit_logs", logId), {
               actorUid: adminUser.uid,
               actorEmail: sanitizeStr((adminUser.email || "").toLowerCase(), BLUEPRINT_LIMITS.emailMax),
               action: "approve_payment_request",
@@ -1396,15 +1638,31 @@ export async function adminReviewActivationRequest(
             });
           }
         } else {
-          // مسار الرفض: الخادم (Firestore Rules عبر request.time) يقرر هل يعود الحساب إلى حالته الفعّالة أم إلى expired
-          // يتم التعامل مع الرفض عبر دالة المعاملة أدناه؛ هنا ننفذ حالة عدم وجود تعديل على tenant أو الحالة المرشحة الأولى
+          // مسار الرفض: فك القفل الذري فقط للطلب المطابق، وعدم تغيير subscriptionStatus من pending_payment إذا كان هناك طلب اشتراك أحدث مربوط وحالته pending
+          const clearSubLock = !isExtraAddon && prevTenant.pendingSubRequestId === req.id;
+          const clearAddonLock = isExtraAddon && prevTenant.pendingAddonRequestId === req.id;
+          const canExitPendingPayment = clearSubLock || !hasOtherActiveLockedSub;
           let nextStatus = prevTenant.subscriptionStatus;
-          if (liveReq.requestType !== "extra_types_addon" && prevTenant.subscriptionStatus === "pending_payment") {
+
+          if (!isExtraAddon && prevTenant.subscriptionStatus === "pending_payment" && canExitPendingPayment) {
             const { primaryStatus } = resolveServerVerifiedStatusCandidates(prevTenant);
             nextStatus = primaryStatus;
             tx.update(tenantRef, {
               subscriptionStatus: nextStatus,
+              ...(clearSubLock ? { pendingSubRequestId: "" } : {}),
               adminNote: sanitizeStr(`تم رفض طلب الدفع #${req.id.slice(-6)}`, BLUEPRINT_LIMITS.adminNoteMax),
+              updatedAt: serverTimestamp(),
+            });
+          } else if (clearSubLock) {
+            tx.update(tenantRef, {
+              pendingSubRequestId: "",
+              adminNote: sanitizeStr(`تم رفض طلب التجديد #${req.id.slice(-6)}`, BLUEPRINT_LIMITS.adminNoteMax),
+              updatedAt: serverTimestamp(),
+            });
+          } else if (clearAddonLock) {
+            tx.update(tenantRef, {
+              pendingAddonRequestId: "",
+              adminNote: sanitizeStr(`تم رفض طلب حزمة الأنواع #${req.id.slice(-6)}`, BLUEPRINT_LIMITS.adminNoteMax),
               updatedAt: serverTimestamp(),
             });
           }
@@ -1414,7 +1672,7 @@ export async function adminReviewActivationRequest(
             subscriptionStatus: nextStatus,
           });
 
-          tx.set(doc(db, "audit_logs", logId), {
+          tx.set(doc(firestoreDb, "audit_logs", logId), {
             actorUid: adminUser.uid,
             actorEmail: sanitizeStr((adminUser.email || "").toLowerCase(), BLUEPRINT_LIMITS.emailMax),
             action: "reject_payment_request",
@@ -1429,7 +1687,7 @@ export async function adminReviewActivationRequest(
           });
         }
       } else {
-        tx.set(doc(db, "audit_logs", logId), {
+        tx.set(doc(firestoreDb, "audit_logs", logId), {
           actorUid: adminUser.uid,
           actorEmail: sanitizeStr((adminUser.email || "").toLowerCase(), BLUEPRINT_LIMITS.emailMax),
           action: decision === "approved" ? "approve_payment_request" : "reject_payment_request",
@@ -1450,14 +1708,15 @@ export async function adminReviewActivationRequest(
     }
 
     // عند رفض طلب دفع لحساب pending_payment ورفض قواعد Firestore استعادة الحالة الفعّالة (لأن الخادم أثبت انتهاء المدة):
-    // ننفذ معاملة ذرية نظيفة تضبط الحالة إلى expired (والتي تتحقق القواعد بدورها من عدم وجود مدة صالحة).
+    // ننفذ معاملة ذرية نظيفة تضبط الحالة إلى expired (فقط إذا لم يكن هناك طلب اشتراك أحدث مربوط بحالة pending) وتفك قفل الطلب المطابق فقط.
     if (decision === "rejected" && isFirestorePermissionDenied(err)) {
       const fallbackLogId = makeSafeDocId("log");
       try {
-        await runTransaction(db, async (tx) => {
-          const reqRef = doc(db, "activation_requests", req.id);
-          const tenantRef = doc(db, "tenants", req.tenantId);
+        await runTransaction(firestoreDb, async (tx) => {
+          const reqRef = doc(firestoreDb, "activation_requests", req.id);
+          const tenantRef = doc(firestoreDb, "tenants", req.tenantId);
 
+          // المرحلة 1: جميع القراءات أولاً (Read-Before-Write)
           const [reqSnap, tenantSnap] = await Promise.all([tx.get(reqRef), tx.get(tenantRef)]);
           if (!reqSnap.exists()) {
             throw new Error("لم يتم العثور على طلب الدفع.");
@@ -1467,22 +1726,51 @@ export async function adminReviewActivationRequest(
             throw new Error("تمت معالجة هذا الطلب مسبقاً ولا يمكن تأكيده أو تغييره مرتين.");
           }
 
+          const prevTenant = tenantSnap.exists() ? (tenantSnap.data() as TenantAccount) : null;
+          const isExtraAddon = liveReq.requestType === "extra_types_addon";
+
+          let hasOtherActiveLockedSub = false;
+          if (prevTenant && !isExtraAddon) {
+            const currentSubPtr = (prevTenant.pendingSubRequestId || "").trim();
+            if (currentSubPtr && currentSubPtr !== req.id) {
+              const lockedSubSnap = await tx.get(doc(firestoreDb, "activation_requests", currentSubPtr));
+              hasOtherActiveLockedSub =
+                !lockedSubSnap.exists() || lockedSubSnap.data()?.status === "pending";
+            }
+          }
+
+          // المرحلة 2: الكتابات الذرية
           tx.update(reqRef, {
             status: "rejected",
             reviewedBy: adminUser.uid,
             updatedAt: serverTimestamp(),
           });
 
-          if (tenantSnap.exists()) {
-            const prevTenant = tenantSnap.data() as TenantAccount;
+          if (prevTenant) {
             const beforeState = summarizeTenantState(prevTenant);
+            const clearSubLock = !isExtraAddon && prevTenant.pendingSubRequestId === req.id;
+            const clearAddonLock = isExtraAddon && prevTenant.pendingAddonRequestId === req.id;
+            const canExitPendingPayment = clearSubLock || !hasOtherActiveLockedSub;
             let nextStatus = prevTenant.subscriptionStatus;
 
-            if (liveReq.requestType !== "extra_types_addon" && prevTenant.subscriptionStatus === "pending_payment") {
+            if (!isExtraAddon && prevTenant.subscriptionStatus === "pending_payment" && canExitPendingPayment) {
               nextStatus = "expired";
               tx.update(tenantRef, {
                 subscriptionStatus: "expired",
+                ...(clearSubLock ? { pendingSubRequestId: "" } : {}),
                 adminNote: sanitizeStr(`تم رفض طلب الدفع #${req.id.slice(-6)}`, BLUEPRINT_LIMITS.adminNoteMax),
+                updatedAt: serverTimestamp(),
+              });
+            } else if (clearSubLock) {
+              tx.update(tenantRef, {
+                pendingSubRequestId: "",
+                adminNote: sanitizeStr(`تم رفض طلب التجديد #${req.id.slice(-6)}`, BLUEPRINT_LIMITS.adminNoteMax),
+                updatedAt: serverTimestamp(),
+              });
+            } else if (clearAddonLock) {
+              tx.update(tenantRef, {
+                pendingAddonRequestId: "",
+                adminNote: sanitizeStr(`تم رفض طلب حزمة الأنواع #${req.id.slice(-6)}`, BLUEPRINT_LIMITS.adminNoteMax),
                 updatedAt: serverTimestamp(),
               });
             }
@@ -1492,7 +1780,7 @@ export async function adminReviewActivationRequest(
               subscriptionStatus: nextStatus,
             });
 
-            tx.set(doc(db, "audit_logs", fallbackLogId), {
+            tx.set(doc(firestoreDb, "audit_logs", fallbackLogId), {
               actorUid: adminUser.uid,
               actorEmail: sanitizeStr((adminUser.email || "").toLowerCase(), BLUEPRINT_LIMITS.emailMax),
               action: "reject_payment_request",
@@ -1835,3 +2123,778 @@ export async function confirmInAppPasswordReset(
 ): Promise<void> {
   await confirmPasswordReset(auth, oobCode, newPassword);
 }
+
+/**
+ * جلب طلبات التفعيل الخاصة بمستأجر واحد فقط (قراءة محدودة متوافقة مع Spark عبر الفهرس التلقائي على ownerUid).
+ */
+export async function fetchTenantActivationRequestsWithDb(
+  firestoreDb: Firestore,
+  tenantId: string
+): Promise<ActivationRequestDoc[]> {
+  const cleanTenantId = sanitizeStr(tenantId, BLUEPRINT_LIMITS.idMax);
+  const q = query(
+    collection(firestoreDb, "activation_requests"),
+    where("ownerUid", "==", cleanTenantId)
+  );
+  const snap = await getDocs(q);
+  return snap.docs
+    .map((d) => ({ id: d.id, ...(d.data() as Omit<ActivationRequestDoc, "id">) }))
+    .sort((a, b) => (tsToMs(a.createdAt) || 0) - (tsToMs(b.createdAt) || 0));
+}
+
+function isLivePendingReqMatch(
+  reqData: Partial<ActivationRequestDoc> | null | undefined,
+  tenantId: string,
+  lockType: ActivationRequestType
+): boolean {
+  if (!reqData) return false;
+  const matchesTenant = reqData.tenantId === tenantId && reqData.ownerUid === tenantId;
+  const matchesType =
+    lockType === "extra_types_addon"
+      ? reqData.requestType === "extra_types_addon"
+      : reqData.requestType !== "extra_types_addon";
+  return reqData.status === "pending" && matchesTenant && matchesType;
+}
+
+function sameIdSet(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  const sa = new Set(a);
+  return b.every((id) => sa.has(id));
+}
+
+/**
+ * تحقق بعدي حقيقي من قاعدة البيانات بعد التسوية أو معالجة المؤشر اليتيم:
+ * يعيد قراءة مستند المستأجر وطلباته (وأي مستند طلب مشار إليه وسجل audit_logs) للتحقق من اتساق الحالة النهائية.
+ */
+export async function verifyTenantReconciliationWithDb(
+  firestoreDb: Firestore,
+  targetTenantId: string,
+  opts?: {
+    auditLogId?: string | null;
+    requireReconciled?: boolean;
+  }
+): Promise<MigrationVerificationResult> {
+  const cleanTenantId = sanitizeStr(targetTenantId, BLUEPRINT_LIMITS.idMax);
+  const [tenantSnap, tenantReqs, auditSnap] = await Promise.all([
+    getDoc(doc(firestoreDb, "tenants", cleanTenantId)),
+    fetchTenantActivationRequestsWithDb(firestoreDb, cleanTenantId),
+    opts?.auditLogId ? getDoc(doc(firestoreDb, "audit_logs", opts.auditLogId)) : Promise.resolve(null),
+  ]);
+
+  if (!tenantSnap.exists()) {
+    throw new MigrationOperationError("TENANT_NOT_FOUND", "لم يتم العثور على حساب الورشة أثناء التحقق البعدي.", false);
+  }
+
+  const freshTenant = tenantSnap.data() as TenantAccount;
+  const reqMap = new Map<string, ActivationRequestDoc>();
+  for (const r of tenantReqs) reqMap.set(r.id, r);
+
+  // إذا كان أحد المؤشرين يشير إلى معرّف خارج قائمة طلبات المستأجر، نقرأه للتحقق الدقيق من نوع اليتم (مفقود أم لمستأجر آخر)
+  const extraPtrIds = [freshTenant.pendingSubRequestId, freshTenant.pendingAddonRequestId]
+    .map((x) => (x || "").trim())
+    .filter((id) => Boolean(id) && !reqMap.has(id));
+
+  if (extraPtrIds.length > 0) {
+    const extraSnaps = await Promise.all(
+      Array.from(new Set(extraPtrIds)).map((id) =>
+        getDoc(doc(firestoreDb, "activation_requests", id))
+      )
+    );
+    for (const s of extraSnaps) {
+      if (s.exists()) {
+        reqMap.set(s.id, { id: s.id, ...(s.data() as Omit<ActivationRequestDoc, "id">) });
+      }
+    }
+  }
+
+  return verifyReconciledTenantSnapshot(freshTenant, tenantReqs, {
+    allRequestsById: reqMap,
+    auditLogId: opts?.auditLogId ?? null,
+    auditLogExists: auditSnap ? auditSnap.exists() : false,
+    requireReconciled: opts?.requireReconciled !== false,
+  });
+}
+
+export async function verifyTenantReconciliation(
+  targetTenantId: string,
+  opts?: {
+    auditLogId?: string | null;
+    requireReconciled?: boolean;
+  }
+): Promise<MigrationVerificationResult> {
+  return verifyTenantReconciliationWithDb(db, targetTenantId, opts);
+}
+
+/**
+ * مسار إداري محدود وآمن لمعالجة المؤشر اليتيم أو المنتهي (مستند طلب مفقود أو منتهٍ مسبقاً) مع تسجيل ذري في audit_logs والتحقق البعدي.
+ * يرفض فك أي مؤشر يشير إلى طلب ما زال pending فعلياً (وتفرض قواعد Firestore المنع نفسه خادمياً).
+ */
+export async function adminClearOrphanedRequestLockWithDb(
+  firestoreDb: Firestore,
+  adminUser: Pick<User, "uid" | "email">,
+  targetTenantId: string,
+  lockType: ActivationRequestType,
+  reason = "معالجة مؤشر طلب يتيم/مفقود من الإدارة",
+  opts?: { beforeCommitHook?: () => void }
+): Promise<TenantMigrationExecutionResult> {
+  const cleanTenantId = sanitizeStr(targetTenantId, BLUEPRINT_LIMITS.idMax);
+  const path = `tenants/${cleanTenantId}`;
+  const logId = makeSafeDocId("log");
+  const actionType = lockType === "extra_types_addon" ? "clear_orphan_addon" : "clear_orphan_sub";
+
+  let workshopName = "";
+  let email = "";
+  let beforeState = "";
+  let afterState = "";
+  let skipped = false;
+
+  try {
+    await runTransaction(firestoreDb, async (tx) => {
+      const tenantRef = doc(firestoreDb, "tenants", cleanTenantId);
+      const tenantSnap = await tx.get(tenantRef);
+      if (!tenantSnap.exists()) {
+        throw new MigrationOperationError("TENANT_NOT_FOUND", "لم يتم العثور على حساب الورشة.", false);
+      }
+      const prev = tenantSnap.data() as TenantAccount;
+      workshopName = prev.workshopName || prev.displayName || "ورشة";
+      email = prev.email;
+      const ptrField = lockType === "extra_types_addon" ? "pendingAddonRequestId" : "pendingSubRequestId";
+      const ptrId = (
+        (lockType === "extra_types_addon" ? prev.pendingAddonRequestId : prev.pendingSubRequestId) || ""
+      ).trim();
+
+      if (!ptrId) {
+        skipped = true;
+        beforeState = summarizeTenantLockState(prev);
+        afterState = beforeState;
+        return;
+      }
+
+      const reqSnap = await tx.get(doc(firestoreDb, "activation_requests", ptrId));
+      if (reqSnap.exists()) {
+        const reqData = reqSnap.data() as Partial<ActivationRequestDoc>;
+        if (isLivePendingReqMatch(reqData, cleanTenantId, lockType)) {
+          throw new MigrationOperationError(
+            "LIVE_POINTER_PROTECTED",
+            "لا يمكن فك هذا المؤشر لأنه يشير إلى طلب معلّق حي؛ يرجى قبول الطلب أو رفضه بدلاً من ذلك.",
+            false
+          );
+        }
+      }
+
+      beforeState = summarizeTenantLockState(prev);
+      afterState = summarizeTenantLockState({
+        ...prev,
+        [ptrField]: "",
+      });
+
+      tx.update(tenantRef, {
+        [ptrField]: "",
+        adminNote: sanitizeStr(reason, BLUEPRINT_LIMITS.adminNoteMax),
+        updatedAt: serverTimestamp(),
+      });
+
+      tx.set(doc(firestoreDb, "audit_logs", logId), {
+        actorUid: adminUser.uid,
+        actorEmail: sanitizeStr((adminUser.email || "").toLowerCase(), BLUEPRINT_LIMITS.emailMax),
+        action: "clear_orphaned_request_lock",
+        targetTenantId: cleanTenantId,
+        details: sanitizeStr(`تحرير مؤشر يتيم (${ptrField}=${ptrId}): ${reason}`, BLUEPRINT_LIMITS.adminNoteMax),
+        beforeState,
+        afterState,
+        createdAt: serverTimestamp(),
+      });
+
+      opts?.beforeCommitHook?.();
+    });
+
+    const verification = await verifyTenantReconciliationWithDb(firestoreDb, cleanTenantId, {
+      auditLogId: skipped ? null : logId,
+      requireReconciled: false,
+    });
+
+    return {
+      tenantId: cleanTenantId,
+      workshopName,
+      email,
+      status: skipped ? "skipped" : "succeeded",
+      actionType,
+      auditLogId: skipped ? null : logId,
+      beforeState,
+      afterState,
+      message: skipped
+        ? "المؤشر فارغ بالفعل؛ تم التخطي دون تعديل."
+        : "تم تحرير المؤشر اليتيم وتسجيل العملية في سجل التدقيق والتحقق من النتيجة بنجاح.",
+      errorCode: null,
+      retryable: false,
+      verification,
+      executedAtIso: new Date().toISOString(),
+    };
+  } catch (err) {
+    if (err instanceof MigrationOperationError) {
+      throw err;
+    }
+    if (isFirestorePermissionDenied(err)) {
+      throw new MigrationOperationError(
+        "PERMISSION_DENIED",
+        "رفضت قواعد أمان Firestore تحرير المؤشر؛ قد يكون مرتبطاً بطلب معلّق حي.",
+        false
+      );
+    }
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function adminClearOrphanedRequestLock(
+  adminUser: User,
+  targetTenantId: string,
+  lockType: ActivationRequestType,
+  reason?: string
+): Promise<TenantMigrationExecutionResult> {
+  return adminClearOrphanedRequestLockWithDb(db, adminUser, targetTenantId, lockType, reason);
+}
+
+/**
+ * مسار إداري صريح لمعالجة حالة pending_payment العالقة بلا أي طلب اشتراك معلّق حي (عبر فرع A2 بتوقيت الخادم فقط).
+ * يرفض التنفيذ إذا وُجد أي طلب اشتراك pending حي، ويستخدم fallback ذري إلى expired عند إثبات الخادم انتهاء المدة.
+ */
+export async function adminResolveStalePendingPaymentWithDb(
+  firestoreDb: Firestore,
+  adminUser: Pick<User, "uid" | "email">,
+  targetTenantId: string,
+  opts?: {
+    note?: string;
+    beforeCommitHook?: () => void;
+  }
+): Promise<TenantMigrationExecutionResult> {
+  const cleanTenantId = sanitizeStr(targetTenantId, BLUEPRINT_LIMITS.idMax);
+  const path = `tenants/${cleanTenantId}`;
+  const note = sanitizeStr(
+    opts?.note || "معالجة حالة pending_payment عالقة بلا طلب اشتراك معلّق حي",
+    BLUEPRINT_LIMITS.adminNoteMax
+  );
+
+  // فحص طازج قبل المعاملة: ممنوع التنفيذ إذا وُجد أي طلب اشتراك pending حي
+  const freshReqs = await fetchTenantActivationRequestsWithDb(firestoreDb, cleanTenantId);
+  const livePendingSubs = freshReqs.filter(
+    (r) => r.status === "pending" && r.requestType !== "extra_types_addon"
+  );
+  if (livePendingSubs.length > 0) {
+    throw new MigrationOperationError(
+      "LIVE_POINTER_PROTECTED",
+      `يوجد ${livePendingSubs.length} طلب اشتراك معلّق حي لهذا الحساب؛ لا يجوز إخراجه من pending_payment عبر مسار الحالات العالقة.`,
+      false
+    );
+  }
+
+  const runAttempt = async (
+    forceExpired: boolean
+  ): Promise<{
+    workshopName: string;
+    email: string;
+    beforeState: string;
+    afterState: string;
+    auditLogId: string | null;
+    skipped: boolean;
+  }> => {
+    const logId = makeSafeDocId("log");
+    let workshopName = "";
+    let email = "";
+    let beforeState = "";
+    let afterState = "";
+    let skipped = false;
+
+    await runTransaction(firestoreDb, async (tx) => {
+      const tenantRef = doc(firestoreDb, "tenants", cleanTenantId);
+      const tenantSnap = await tx.get(tenantRef);
+      if (!tenantSnap.exists()) {
+        throw new MigrationOperationError("TENANT_NOT_FOUND", "لم يتم العثور على حساب الورشة.", false);
+      }
+      const prev = tenantSnap.data() as TenantAccount;
+      workshopName = prev.workshopName || prev.displayName || "ورشة";
+      email = prev.email;
+      const curSubPtr = (prev.pendingSubRequestId || "").trim();
+
+      const curSubSnap = curSubPtr
+        ? await tx.get(doc(firestoreDb, "activation_requests", curSubPtr))
+        : null;
+
+      if (curSubSnap?.exists() && isLivePendingReqMatch(curSubSnap.data() as Partial<ActivationRequestDoc>, cleanTenantId, "subscription")) {
+        throw new MigrationOperationError(
+          "LIVE_POINTER_PROTECTED",
+          "مؤشر الاشتراك يشير إلى طلب معلّق حي داخل قاعدة البيانات؛ تم إيقاف العملية لحماية المؤشر.",
+          false
+        );
+      }
+
+      if (prev.subscriptionStatus !== "pending_payment") {
+        skipped = true;
+        beforeState = summarizeTenantLockState(prev);
+        afterState = beforeState;
+        return;
+      }
+
+      const nextStatus = forceExpired
+        ? "expired"
+        : resolveServerVerifiedStatusCandidates(prev).primaryStatus;
+
+      const patch: Record<string, unknown> = {
+        subscriptionStatus: nextStatus,
+        adminNote: note,
+        updatedAt: serverTimestamp(),
+      };
+      if (curSubPtr) {
+        patch.pendingSubRequestId = "";
+      }
+
+      beforeState = summarizeTenantLockState(prev);
+      afterState = summarizeTenantLockState({
+        ...prev,
+        subscriptionStatus: nextStatus,
+        pendingSubRequestId: curSubPtr ? "" : prev.pendingSubRequestId,
+      });
+
+      tx.update(tenantRef, patch);
+      tx.set(doc(firestoreDb, "audit_logs", logId), {
+        actorUid: adminUser.uid,
+        actorEmail: sanitizeStr((adminUser.email || "").toLowerCase(), BLUEPRINT_LIMITS.emailMax),
+        action: "resolve_stale_pending_payment",
+        targetTenantId: cleanTenantId,
+        details: sanitizeStr(
+          `معالجة حالة pending_payment عالقة للورشة ${prev.email} (الحالة الموثّقة: ${nextStatus})`,
+          BLUEPRINT_LIMITS.adminNoteMax
+        ),
+        beforeState,
+        afterState,
+        createdAt: serverTimestamp(),
+      });
+
+      opts?.beforeCommitHook?.();
+    });
+
+    return {
+      workshopName,
+      email,
+      beforeState,
+      afterState,
+      auditLogId: skipped ? null : logId,
+      skipped,
+    };
+  };
+
+  try {
+    let outcome;
+    try {
+      outcome = await runAttempt(false);
+    } catch (firstErr) {
+      if (firstErr instanceof MigrationOperationError) {
+        throw firstErr;
+      }
+      if (isFirestorePermissionDenied(firstErr)) {
+        // الخادم أثبت انتهاء مدة الاشتراك/التجربة؛ ننتقل ذرياً إلى expired
+        outcome = await runAttempt(true);
+      } else {
+        throw firstErr;
+      }
+    }
+
+    const verification = await verifyTenantReconciliationWithDb(firestoreDb, cleanTenantId, {
+      auditLogId: outcome.auditLogId,
+      requireReconciled: false,
+    });
+
+    return {
+      tenantId: cleanTenantId,
+      workshopName: outcome.workshopName,
+      email: outcome.email,
+      status: outcome.skipped ? "skipped" : "succeeded",
+      actionType: "resolve_stale_pending_payment",
+      auditLogId: outcome.auditLogId,
+      beforeState: outcome.beforeState,
+      afterState: outcome.afterState,
+      message: outcome.skipped
+        ? "الحساب ليس في حالة pending_payment؛ تم التخطي دون تعديل."
+        : "تمت معالجة حالة pending_payment العالقة بتوقيت الخادم وتسجيلها في سجل التدقيق.",
+      errorCode: null,
+      retryable: false,
+      verification,
+      executedAtIso: new Date().toISOString(),
+    };
+  } catch (err) {
+    if (err instanceof MigrationOperationError) {
+      throw err;
+    }
+    if (isFirestorePermissionDenied(err)) {
+      throw new MigrationOperationError(
+        "PERMISSION_DENIED",
+        "رفضت قواعد Firestore معالجة حالة pending_payment؛ يرجى التحقق من عدم وجود طلب معلّق حي.",
+        false
+      );
+    }
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function adminResolveStalePendingPayment(
+  adminUser: User,
+  targetTenantId: string,
+  opts?: { note?: string }
+): Promise<TenantMigrationExecutionResult> {
+  return adminResolveStalePendingPaymentWithDb(db, adminUser, targetTenantId, opts);
+}
+
+/**
+ * مسار إداري صريح ومحصّن (فرع A4 في القواعد) لاعتماد تسوية الطلبات القديمة لحساب مستأجر:
+ * - يعيد فحص طلبات المستأجر قبل المعاملة ويمنع تسوية أي حساب لديه طلبات pending مكررة.
+ * - يقرأ المستأجر وجميع مستندات المؤشرات داخل Firestore Transaction قبل أي كتابة (Read-Before-Write).
+ * - يمنع منعاً باتاً استبدال أو تفريغ أي مؤشر يشير إلى طلب pending حي.
+ * - قابل لإعادة التشغيل الآمن (Idempotent): يتخطى الحساب المسوّى المتسق دون كتابة زائدة.
+ * - يكتب audit_logs ذرياً مع beforeState/afterState وauditLogId، ثم ينفّذ التحقق البعدي مباشرة.
+ */
+export async function adminReconcileTenantRequestLocksWithDb(
+  firestoreDb: Firestore,
+  adminUser: Pick<User, "uid" | "email">,
+  targetTenantId: string,
+  opts?: {
+    bindSubRequestId?: string;
+    bindAddonRequestId?: string;
+    note?: string;
+    expectedDryRun?: Pick<
+      TenantMigrationDryRunPlan,
+      | "expectedCurrentSubPtr"
+      | "expectedCurrentAddonPtr"
+      | "expectedPendingSubIds"
+      | "expectedPendingAddonIds"
+    >;
+    beforeCommitHook?: () => void;
+    skipPostVerify?: boolean;
+  }
+): Promise<TenantMigrationExecutionResult> {
+  const cleanTenantId = sanitizeStr(targetTenantId, BLUEPRINT_LIMITS.idMax);
+  const path = `tenants/${cleanTenantId}`;
+  const logId = makeSafeDocId("log");
+
+  const reqSubTarget =
+    opts?.bindSubRequestId !== undefined
+      ? sanitizeStr(opts.bindSubRequestId, BLUEPRINT_LIMITS.idMax)
+      : undefined;
+  const reqAddonTarget =
+    opts?.bindAddonRequestId !== undefined
+      ? sanitizeStr(opts.bindAddonRequestId, BLUEPRINT_LIMITS.idMax)
+      : undefined;
+
+  // المرحلة 0: فحص طازج لطلبات هذا المستأجر فقط قبل فتح المعاملة (Spark-safe)
+  const freshReqs = await fetchTenantActivationRequestsWithDb(firestoreDb, cleanTenantId);
+  const pendingSubReqs = freshReqs.filter(
+    (r) => r.status === "pending" && r.requestType !== "extra_types_addon"
+  );
+  const pendingAddonReqs = freshReqs.filter(
+    (r) => r.status === "pending" && r.requestType === "extra_types_addon"
+  );
+
+  if (pendingSubReqs.length > 1 || pendingAddonReqs.length > 1) {
+    throw new MigrationOperationError(
+      "DUPLICATE_PENDING_REQUESTS",
+      `الحساب محجوب لوجود طلبات معلّقة مكررة (اشتراك: ${pendingSubReqs.length}، إضافات: ${pendingAddonReqs.length}). يجب البتّ في الطلبات الزائدة أولاً.`,
+      false
+    );
+  }
+
+  if (opts?.expectedDryRun) {
+    const curPendingSubIds = pendingSubReqs.map((r) => r.id);
+    const curPendingAddonIds = pendingAddonReqs.map((r) => r.id);
+    if (
+      !sameIdSet(curPendingSubIds, opts.expectedDryRun.expectedPendingSubIds) ||
+      !sameIdSet(curPendingAddonIds, opts.expectedDryRun.expectedPendingAddonIds)
+    ) {
+      throw new MigrationOperationError(
+        "STALE_DRY_RUN_PLAN",
+        "تغيّرت قائمة الطلبات المعلّقة لهذا الحساب منذ آخر معاينة (Dry Run)؛ يرجى تحديث الجرد وإعادة المعاينة.",
+        false
+      );
+    }
+  }
+
+  let workshopName = "";
+  let email = "";
+  let beforeState = "";
+  let afterState = "";
+  let skippedAsIdempotent = false;
+
+  try {
+    await runTransaction(firestoreDb, async (tx) => {
+      const tenantRef = doc(firestoreDb, "tenants", cleanTenantId);
+
+      // المرحلة 1: جميع القراءات أولاً داخل المعاملة (Read-Before-Write)
+      const tenantSnap = await tx.get(tenantRef);
+      if (!tenantSnap.exists()) {
+        throw new MigrationOperationError("TENANT_NOT_FOUND", "لم يتم العثور على حساب الورشة.", false);
+      }
+      const prev = tenantSnap.data() as TenantAccount;
+      workshopName = prev.workshopName || prev.displayName || "ورشة";
+      email = prev.email;
+
+      const curSubPtr = (prev.pendingSubRequestId || "").trim();
+      const curAddonPtr = (prev.pendingAddonRequestId || "").trim();
+
+      if (
+        opts?.expectedDryRun &&
+        (curSubPtr !== opts.expectedDryRun.expectedCurrentSubPtr ||
+          curAddonPtr !== opts.expectedDryRun.expectedCurrentAddonPtr)
+      ) {
+        throw new MigrationOperationError(
+          "STALE_DRY_RUN_PLAN",
+          "تغيّرت مؤشرات الأقفال على مستند الورشة منذ المعاينة؛ يرجى تحديث الجرد وإعادة المعاينة.",
+          false
+        );
+      }
+
+      const idsToRead = new Set<string>();
+      if (curSubPtr) idsToRead.add(curSubPtr);
+      if (curAddonPtr) idsToRead.add(curAddonPtr);
+      if (reqSubTarget) idsToRead.add(reqSubTarget);
+      if (reqAddonTarget) idsToRead.add(reqAddonTarget);
+      if (pendingSubReqs[0]) idsToRead.add(pendingSubReqs[0].id);
+      if (pendingAddonReqs[0]) idsToRead.add(pendingAddonReqs[0].id);
+
+      const idList = Array.from(idsToRead);
+      const reqSnaps = await Promise.all(
+        idList.map((id) => tx.get(doc(firestoreDb, "activation_requests", id)))
+      );
+      const txReqMap = new Map<string, Partial<ActivationRequestDoc> | null>();
+      idList.forEach((id, idx) => {
+        txReqMap.set(
+          id,
+          reqSnaps[idx].exists() ? (reqSnaps[idx].data() as Partial<ActivationRequestDoc>) : null
+        );
+      });
+
+      const curSubLive = Boolean(
+        curSubPtr && isLivePendingReqMatch(txReqMap.get(curSubPtr), cleanTenantId, "subscription")
+      );
+      const curAddonLive = Boolean(
+        curAddonPtr && isLivePendingReqMatch(txReqMap.get(curAddonPtr), cleanTenantId, "extra_types_addon")
+      );
+
+      // حماية مطلقة: ممنوع استبدال أو تفريغ أي مؤشر يشير إلى طلب pending حي
+      if (curSubLive && reqSubTarget !== undefined && reqSubTarget !== curSubPtr) {
+        throw new MigrationOperationError(
+          "LIVE_POINTER_PROTECTED",
+          `ممنوع استبدال أو مسح مؤشر الاشتراك الحي (${curSubPtr}) داخل عملية التسوية.`,
+          false
+        );
+      }
+      if (curAddonLive && reqAddonTarget !== undefined && reqAddonTarget !== curAddonPtr) {
+        throw new MigrationOperationError(
+          "LIVE_POINTER_PROTECTED",
+          `ممنوع استبدال أو مسح مؤشر الإضافات الحي (${curAddonPtr}) داخل عملية التسوية.`,
+          false
+        );
+      }
+
+      // تحديد القيم المستهدفة النهائية مع التحقق من وجود وصحة أي طلب مستهدف بالربط
+      let nextSubPtr = curSubPtr;
+      if (reqSubTarget !== undefined) {
+        if (reqSubTarget !== "") {
+          const targetDoc = txReqMap.get(reqSubTarget);
+          if (!isLivePendingReqMatch(targetDoc, cleanTenantId, "subscription")) {
+            throw new MigrationOperationError(
+              "INVALID_TARGET_REQUEST",
+              `طلب الاشتراك المستهدف بالربط (${reqSubTarget}) غير موجود أو لم يعد بحالة pending لهذا المستأجر.`,
+              false
+            );
+          }
+        }
+        nextSubPtr = reqSubTarget;
+      }
+
+      let nextAddonPtr = curAddonPtr;
+      if (reqAddonTarget !== undefined) {
+        if (reqAddonTarget !== "") {
+          const targetDoc = txReqMap.get(reqAddonTarget);
+          if (!isLivePendingReqMatch(targetDoc, cleanTenantId, "extra_types_addon")) {
+            throw new MigrationOperationError(
+              "INVALID_TARGET_REQUEST",
+              `طلب الإضافة المستهدف بالربط (${reqAddonTarget}) غير موجود أو لم يعد بحالة pending لهذا المستأجر.`,
+              false
+            );
+          }
+        }
+        nextAddonPtr = reqAddonTarget;
+      }
+
+      // منع اعتماد requestLocksReconciled = true مع ترك طلب pending وحيد غير مربوط
+      const liveTxSub = pendingSubReqs[0] &&
+        isLivePendingReqMatch(txReqMap.get(pendingSubReqs[0].id), cleanTenantId, "subscription")
+        ? pendingSubReqs[0].id
+        : null;
+      const liveTxAddon = pendingAddonReqs[0] &&
+        isLivePendingReqMatch(txReqMap.get(pendingAddonReqs[0].id), cleanTenantId, "extra_types_addon")
+        ? pendingAddonReqs[0].id
+        : null;
+
+      if (liveTxSub && nextSubPtr !== liveTxSub) {
+        throw new MigrationOperationError(
+          "STALE_DRY_RUN_PLAN",
+          `يوجد طلب اشتراك معلّق حي (${liveTxSub}) غير مربوط في خطة التسوية؛ يجب ربطه قبل اعتماد التسوية.`,
+          false
+        );
+      }
+      if (liveTxAddon && nextAddonPtr !== liveTxAddon) {
+        throw new MigrationOperationError(
+          "STALE_DRY_RUN_PLAN",
+          `يوجد طلب حزمة إضافية معلّق حي (${liveTxAddon}) غير مربوط في خطة التسوية؛ يجب ربطه قبل اعتماد التسوية.`,
+          false
+        );
+      }
+
+      // منع ترك مؤشر يتيم عند عدم تمرير تنظيفه صراحةً
+      const curSubOrphan = Boolean(curSubPtr && !curSubLive);
+      const curAddonOrphan = Boolean(curAddonPtr && !curAddonLive);
+      if (curSubOrphan && nextSubPtr === curSubPtr) {
+        throw new MigrationOperationError(
+          "STALE_DRY_RUN_PLAN",
+          `مؤشر الاشتراك (${curSubPtr}) يتيم ويجب تفريغه أو استبداله بالطلب الحي الوحيد أثناء التسوية.`,
+          false
+        );
+      }
+      if (curAddonOrphan && nextAddonPtr === curAddonPtr) {
+        throw new MigrationOperationError(
+          "STALE_DRY_RUN_PLAN",
+          `مؤشر الإضافات (${curAddonPtr}) يتيم ويجب تفريغه أو استبداله بالطلب الحي الوحيد أثناء التسوية.`,
+          false
+        );
+      }
+
+      // تطابق صارم مع قاعدة A4: ممنوع pending_payment بمؤشر اشتراك فارغ
+      if (prev.subscriptionStatus === "pending_payment" && !nextSubPtr) {
+        throw new MigrationOperationError(
+          "PENDING_PAYMENT_REQUIRES_RESOLUTION",
+          "الحساب في حالة pending_payment دون طلب اشتراك معلّق حي؛ يجب معالجة الحالة العالقة أولاً قبل التسوية.",
+          false
+        );
+      }
+
+      beforeState = summarizeTenantLockState(prev);
+
+      // قابلية إعادة التشغيل الآمن (Idempotency): إذا كان الحساب مسوّى ومتسقاً بالفعل نُنهي دون كتابة
+      const subChanged = nextSubPtr !== curSubPtr;
+      const addonChanged = nextAddonPtr !== curAddonPtr;
+      if (prev.requestLocksReconciled === true && !subChanged && !addonChanged) {
+        skippedAsIdempotent = true;
+        afterState = beforeState;
+        return;
+      }
+
+      const patch: Record<string, unknown> = {
+        requestLocksReconciled: true,
+        adminNote: sanitizeStr(
+          opts?.note || "اعتماد تسوية أقفال طلبات التفعيل القديمة إدارياً",
+          BLUEPRINT_LIMITS.adminNoteMax
+        ),
+        updatedAt: serverTimestamp(),
+      };
+      if (subChanged) {
+        patch.pendingSubRequestId = nextSubPtr;
+      }
+      if (addonChanged) {
+        patch.pendingAddonRequestId = nextAddonPtr;
+      }
+
+      afterState = summarizeTenantLockState({
+        ...prev,
+        requestLocksReconciled: true,
+        pendingSubRequestId: nextSubPtr,
+        pendingAddonRequestId: nextAddonPtr,
+      });
+
+      // المرحلة 2: الكتابة الذرية (المستأجر + سجل التدقيق معاً)
+      tx.update(tenantRef, patch);
+
+      tx.set(doc(firestoreDb, "audit_logs", logId), {
+        actorUid: adminUser.uid,
+        actorEmail: sanitizeStr((adminUser.email || "").toLowerCase(), BLUEPRINT_LIMITS.emailMax),
+        action: "reconcile_request_locks",
+        targetTenantId: cleanTenantId,
+        details: sanitizeStr(
+          `تسوية أقفال طلبات التفعيل القديمة للورشة ${prev.email}`,
+          BLUEPRINT_LIMITS.adminNoteMax
+        ),
+        beforeState,
+        afterState,
+        createdAt: serverTimestamp(),
+      });
+
+      opts?.beforeCommitHook?.();
+    });
+
+    const verification = opts?.skipPostVerify
+      ? null
+      : await verifyTenantReconciliationWithDb(firestoreDb, cleanTenantId, {
+          auditLogId: skippedAsIdempotent ? null : logId,
+          requireReconciled: true,
+        });
+
+    if (verification && !verification.verified) {
+      throw new MigrationOperationError(
+        "VERIFICATION_MISMATCH",
+        `فشل التحقق البعدي بعد التسوية: ${verification.remainingIssues.join(" | ")}`,
+        true
+      );
+    }
+
+    return {
+      tenantId: cleanTenantId,
+      workshopName,
+      email,
+      status: skippedAsIdempotent ? "skipped" : "succeeded",
+      actionType: skippedAsIdempotent ? "noop" : "reconcile",
+      auditLogId: skippedAsIdempotent ? null : logId,
+      beforeState,
+      afterState,
+      message: skippedAsIdempotent
+        ? "الحساب مسوّى ومتسق بالفعل (Idempotent)؛ تم التخطي دون إعادة كتابة."
+        : "تمت تسوية الحساب وتسجيل العملية ذرياً في سجل التدقيق واجتياز التحقق البعدي بنجاح.",
+      errorCode: null,
+      retryable: false,
+      verification,
+      executedAtIso: new Date().toISOString(),
+    };
+  } catch (err) {
+    if (err instanceof MigrationOperationError) {
+      throw err;
+    }
+    if (isFirestorePermissionDenied(err)) {
+      throw new MigrationOperationError(
+        "PERMISSION_DENIED",
+        "رفضت قواعد أمان Firestore عملية التسوية (تحقق من حالة pending_payment وعدم المساس بمؤشر حي).",
+        false
+      );
+    }
+    throw new MigrationOperationError(
+      "TRANSACTION_FAILED",
+      err instanceof Error ? err.message : "فشلت معاملة التسوية في منتصف التنفيذ دون أي تعديل جزئي.",
+      true
+    );
+  }
+}
+
+export async function adminReconcileTenantRequestLocks(
+  adminUser: User,
+  targetTenantId: string,
+  opts?: {
+    bindSubRequestId?: string;
+    bindAddonRequestId?: string;
+    note?: string;
+    expectedDryRun?: Pick<
+      TenantMigrationDryRunPlan,
+      | "expectedCurrentSubPtr"
+      | "expectedCurrentAddonPtr"
+      | "expectedPendingSubIds"
+      | "expectedPendingAddonIds"
+    >;
+  }
+): Promise<TenantMigrationExecutionResult> {
+  return adminReconcileTenantRequestLocksWithDb(db, adminUser, targetTenantId, opts);
+}
+

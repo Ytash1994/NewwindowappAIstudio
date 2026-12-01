@@ -220,3 +220,47 @@ export function consumePendingSignupProfile(
     return undefined;
   }
 }
+
+const SPECS_KEY = "winCalcSpecs_v1";
+
+export interface ExportSpecsDraft {
+  color: string;
+  glass: string;
+  notes: string;
+  pricePerSqm: string;
+}
+
+export function loadScopedExportSpecs(
+  uid: string | null | undefined,
+  storage?: StorageLike
+): ExportSpecsDraft {
+  const empty: ExportSpecsDraft = { color: "", glass: "", notes: "", pricePerSqm: "" };
+  const ls = getLocalStorageSafe(storage);
+  if (!ls || !uid) return empty;
+  try {
+    const raw = JSON.parse(ls.getItem(getScopedKey(SPECS_KEY, uid)) || "null");
+    if (!raw || typeof raw !== "object") return empty;
+    return {
+      color: typeof raw.color === "string" ? raw.color.slice(0, 80) : "",
+      glass: typeof raw.glass === "string" ? raw.glass.slice(0, 80) : "",
+      notes: typeof raw.notes === "string" ? raw.notes.slice(0, 160) : "",
+      pricePerSqm: typeof raw.pricePerSqm === "string" ? raw.pricePerSqm.slice(0, 24) : "",
+    };
+  } catch {
+    return empty;
+  }
+}
+
+export function saveScopedExportSpecs(
+  uid: string | null | undefined,
+  draft: ExportSpecsDraft,
+  storage?: StorageLike
+): void {
+  const ls = getLocalStorageSafe(storage);
+  if (!ls || !uid) return;
+  try {
+    ls.setItem(getScopedKey(SPECS_KEY, uid), JSON.stringify(draft));
+  } catch {
+    // تجاهل امتلاء التخزين
+  }
+}

@@ -4,8 +4,8 @@
  * التشغيل الموصى به (يتطلب Java 17+ ومثبت Firebase CLI):
  *   npm run test:rules:emulator
  *
- * أو عند تشغيل محاكي Firestore مسبقاً على المنفذ 8080:
- *   FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 npm run test:rules:direct
+ * أو عند تشغيل محاكي Firestore مسبقاً على المنفذ 8899:
+ *   FIRESTORE_EMULATOR_HOST=127.0.0.1:8899 npm run test:rules:direct
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -31,6 +31,23 @@ import {
   where,
   type Firestore,
 } from "firebase/firestore";
+import {
+  adminClearOrphanedRequestLockWithDb,
+  adminReconcileTenantRequestLocksWithDb,
+  adminResolveStalePendingPaymentWithDb,
+  adminReviewActivationRequestWithDb,
+  verifyTenantReconciliationWithDb,
+} from "../src/saas/service";
+import {
+  MAX_MIGRATION_BATCH_SIZE,
+  MigrationOperationError,
+  buildBatchReconciliationDryRun,
+  buildMigrationInventory,
+  buildTenantReconciliationPlan,
+  runSafeMigrationBatch,
+  selectRetryableFailedPlans,
+} from "../src/saas/migration";
+import type { ActivationRequestDoc, TenantAccount } from "../src/saas/types";
 
 const OWNER_EMAIL = "xtashtoush@gmail.com";
 const OWNER_UID = "owner_admin_uid";
@@ -40,9 +57,9 @@ const DAY_MS = 86_400_000;
 const BUILTIN_TYPE = "شباك 3 مجاري نظامي";
 
 function parseEmulatorHost(): { host: string; port: number } {
-  const raw = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8080";
+  const raw = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8899";
   const [host, portStr] = raw.split(":");
-  const port = Number(portStr) || 8080;
+  const port = Number(portStr) || 8899;
   return { host: host || "127.0.0.1", port };
 }
 
@@ -101,10 +118,21 @@ function makeSeedTenant(
     adminNote: "",
     projectCount: 0,
     extraCustomTypesQuota: 0,
+    requestLocksReconciled: true,
     createdAt: now,
     updatedAt: now,
     ...overrides,
   };
+}
+
+function makeLegacySeedTenant(
+  uid: string,
+  email: string,
+  overrides: Record<string, unknown> = {}
+) {
+  const base = makeSeedTenant(uid, email, overrides) as Record<string, unknown>;
+  delete base.requestLocksReconciled;
+  return base;
 }
 
 function makeProjectDoc(
@@ -221,7 +249,7 @@ async function seedBaseFixtures(testEnv: RulesTestEnvironment): Promise<void> {
     );
     await setDoc(
       doc(db, "tenants", "pending_expired"),
-      makeSeedTenant("pending_expired", "pending_expired@workshop.jo", {
+      makeLegacySeedTenant("pending_expired", "pending_expired@workshop.jo", {
         subscriptionStatus: "pending_payment",
         planId: "trial",
         trialDays: 7,
@@ -536,7 +564,7 @@ async function main() {
     });
 
     // 4. مستخدم انتهت تجربته (trialing و pending_payment)
-    await runCase("قفل المشاريع للمستخدم المنتهية تجربته (بما فيها pending_payment) مع السماح بطلب كليك", async () => {
+    await runCase("قفل المشاريع للمستخدم المنتهية تجربته (بما فيها pending_payment) مع قفل ذري لطلب كليك ومنع التكرار على pending_payment القديم", async () => {
       for (const [uid, email] of [
         ["trial_expired", "trial_expired@workshop.jo"],
         ["pending_expired", "pending_expired@workshop.jo"],
@@ -552,13 +580,39 @@ async function main() {
           })
         );
         await assertFails(deleteDoc(doc(db, "tenants", uid, "projects", "proj_existing")));
+      }
 
-        // لكن يُسمح له بتقديم طلب تفعيل CliQ بحالة pending
-        await assertSucceeds(
-          setDoc(doc(db, "activation_requests", `req_new_${uid}`), {
-            tenantId: uid,
-            ownerUid: uid,
-            email,
+      // 1) إنشاء طلب مفرد بدون قفل ذري على tenants/{uid} -> مرفوض
+      const trialExpDb = asDb(
+        testEnv.authenticatedContext("trial_expired", {
+          email: "trial_expired@workshop.jo",
+          email_verified: true,
+        })
+      );
+      await assertFails(
+        setDoc(doc(trialExpDb, "activation_requests", "req_standalone_denied"), {
+          tenantId: "trial_expired",
+          ownerUid: "trial_expired",
+          email: "trial_expired@workshop.jo",
+          workshopName: "ورشة اختبار",
+          phone: "0790000001",
+          planId: "starter",
+          billingCycle: "monthly",
+          cliqNote: "بدون قفل",
+          status: "pending",
+          reviewedBy: "",
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // 2) trial_expired يُنشئ طلب كليك ذرياً مع ربط pendingSubRequestId وتحويله إلى pending_payment -> قبول
+      await assertSucceeds(
+        runTransaction(trialExpDb, async (tx) => {
+          tx.set(doc(trialExpDb, "activation_requests", "req_new_trial_expired"), {
+            tenantId: "trial_expired",
+            ownerUid: "trial_expired",
+            email: "trial_expired@workshop.jo",
             workshopName: "ورشة اختبار",
             phone: "0790000001",
             planId: "starter",
@@ -568,9 +622,45 @@ async function main() {
             reviewedBy: "",
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
-          })
-        );
-      }
+          });
+          tx.update(doc(trialExpDb, "tenants", "trial_expired"), {
+            subscriptionStatus: "pending_payment",
+            pendingSubRequestId: "req_new_trial_expired",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      // 3) pending_expired (حالة قديمة pending_payment بلا مؤشر) يُرفض له إنشاء طلب جديد (fail-closed)
+      const pendExpDb = asDb(
+        testEnv.authenticatedContext("pending_expired", {
+          email: "pending_expired@workshop.jo",
+          email_verified: true,
+        })
+      );
+      await assertFails(
+        runTransaction(pendExpDb, async (tx) => {
+          tx.set(doc(pendExpDb, "activation_requests", "req_dup_legacy_pending"), {
+            tenantId: "pending_expired",
+            ownerUid: "pending_expired",
+            email: "pending_expired@workshop.jo",
+            workshopName: "ورشة اختبار",
+            phone: "0790000001",
+            planId: "starter",
+            billingCycle: "monthly",
+            cliqNote: "محاولة تكرار",
+            status: "pending",
+            reviewedBy: "",
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(doc(pendExpDb, "tenants", "pending_expired"), {
+            subscriptionStatus: "pending_payment",
+            pendingSubRequestId: "req_dup_legacy_pending",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
     });
 
     // 5. تجاوز حد المشاريع maxProjects وعداد projectCount الذري
@@ -883,9 +973,9 @@ async function main() {
         })
       );
 
-      // Business (base=5, extra=0) يطلب +5 (المجموع 10) -> قبول
-      await assertSucceeds(
-        setDoc(doc(bizDb, "activation_requests", "req_addon_ok"), {
+      // Business (base=5, extra=0) يطلب +5 (المجموع 10) بدون قفل ذري -> رفض، ومع قفل pendingAddonRequestId ذرياً -> قبول
+      await assertFails(
+        setDoc(doc(bizDb, "activation_requests", "req_addon_standalone_denied"), {
           tenantId: "biz_user",
           ownerUid: "biz_user",
           email: "biz@workshop.jo",
@@ -893,7 +983,7 @@ async function main() {
           phone: "0790000001",
           planId: "business",
           billingCycle: "monthly",
-          cliqNote: "حزمة إضافية",
+          cliqNote: "بدون قفل ذري",
           status: "pending",
           reviewedBy: "",
           requestType: "extra_types_addon",
@@ -904,24 +994,56 @@ async function main() {
         })
       );
 
-      // Business Plus (base=5, extra=5 = 10 بالفعل) يطلب +5 إضافية (المجموع 15 > 10) -> رفض
+      await assertSucceeds(
+        runTransaction(bizDb, async (tx) => {
+          tx.set(doc(bizDb, "activation_requests", "req_addon_ok"), {
+            tenantId: "biz_user",
+            ownerUid: "biz_user",
+            email: "biz@workshop.jo",
+            workshopName: "ورشة اختبار",
+            phone: "0790000001",
+            planId: "business",
+            billingCycle: "monthly",
+            cliqNote: "حزمة إضافية",
+            status: "pending",
+            reviewedBy: "",
+            requestType: "extra_types_addon",
+            extraTypesCount: 5,
+            addonPriceJod: 10,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(doc(bizDb, "tenants", "biz_user"), {
+            pendingAddonRequestId: "req_addon_ok",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      // Business Plus (base=5, extra=5 = 10 بالفعل) يطلب +5 إضافية (المجموع 15 > 10) حتى مع قفل ذري -> رفض
       await assertFails(
-        setDoc(doc(bizPlusDb, "activation_requests", "req_addon_over10"), {
-          tenantId: "biz_plus_user",
-          ownerUid: "biz_plus_user",
-          email: "biz_plus@workshop.jo",
-          workshopName: "ورشة اختبار",
-          phone: "0790000001",
-          planId: "business",
-          billingCycle: "monthly",
-          cliqNote: "محاولة تجاوز 10",
-          status: "pending",
-          reviewedBy: "",
-          requestType: "extra_types_addon",
-          extraTypesCount: 5,
-          addonPriceJod: 10,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
+        runTransaction(bizPlusDb, async (tx) => {
+          tx.set(doc(bizPlusDb, "activation_requests", "req_addon_over10"), {
+            tenantId: "biz_plus_user",
+            ownerUid: "biz_plus_user",
+            email: "biz_plus@workshop.jo",
+            workshopName: "ورشة اختبار",
+            phone: "0790000001",
+            planId: "business",
+            billingCycle: "monthly",
+            cliqNote: "محاولة تجاوز 10",
+            status: "pending",
+            reviewedBy: "",
+            requestType: "extra_types_addon",
+            extraTypesCount: 5,
+            addonPriceJod: 10,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(doc(bizPlusDb, "tenants", "biz_plus_user"), {
+            pendingAddonRequestId: "req_addon_over10",
+            updatedAt: serverTimestamp(),
+          });
         })
       );
 
@@ -2380,6 +2502,1697 @@ async function main() {
           });
         })
       );
+    });
+
+    // 22. منع تكرار طلبات التفعيل والاشتراك وحزم الأنواع الإضافية وتسوية البيانات القديمة ومنع القفل الدائم (جميع السيناريوهات)
+    await runCase("منع تكرار طلبات التفعيل والتجديد والإضافات ذرياً + بوابة تسوية البيانات القديمة + منع القفل الدائم + fallback (اختبارات قواعد فعلية)", async () => {
+      const nowMs = Date.now();
+      const adminActor = { uid: OWNER_UID, email: OWNER_EMAIL };
+      const adminDb = asDb(
+        testEnv.authenticatedContext(OWNER_UID, {
+          email: OWNER_EMAIL,
+          email_verified: true,
+        })
+      );
+
+      const makeSubReqPayload = (uid: string, email: string, note = "حوالة كليك") => ({
+        tenantId: uid,
+        ownerUid: uid,
+        email,
+        workshopName: "ورشة اختبار",
+        phone: "0790000001",
+        planId: "pro",
+        billingCycle: "monthly",
+        cliqNote: note,
+        status: "pending",
+        reviewedBy: "",
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      const makeAddonReqPayload = (uid: string, email: string, note = "حزمة إضافية") => ({
+        tenantId: uid,
+        ownerUid: uid,
+        email,
+        workshopName: "ورشة اختبار",
+        phone: "0790000001",
+        planId: "business",
+        billingCycle: "monthly",
+        cliqNote: note,
+        status: "pending",
+        reviewedBy: "",
+        requestType: "extra_types_addon",
+        extraTypesCount: 5,
+        addonPriceJod: 10,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const db = asDb(ctx);
+        // مستخدم 1: تجربة سارية مسوّاة لاختبار الإنشاء والتكرار والقبول والرفض وتحديث المالك
+        await setDoc(
+          doc(db, "tenants", "dup_sub_u"),
+          makeSeedTenant("dup_sub_u", "dup_sub@workshop.jo", {
+            subscriptionStatus: "trialing",
+            planId: "trial",
+            trialDays: 7,
+            activeUntil: null,
+            createdAt: Timestamp.fromMillis(nowMs - 1 * DAY_MS),
+          })
+        );
+        // مستخدم 2: لاختبار معاملتين متزامنتين حقيقيتين (Promise.allSettled) بدون أي حارس JS
+        await setDoc(
+          doc(db, "tenants", "dup_conc_u"),
+          makeSeedTenant("dup_conc_u", "dup_conc@workshop.jo", {
+            subscriptionStatus: "trialing",
+            planId: "trial",
+            trialDays: 7,
+            activeUntil: null,
+            createdAt: Timestamp.fromMillis(nowMs - 1 * DAY_MS),
+          })
+        );
+        // مستخدم 3: مشترك business فعّال مسوّى لاختبار استقلالية قفل الاشتراك عن قفل الحزمة الإضافية
+        await setDoc(
+          doc(db, "tenants", "dup_biz_u"),
+          makeSeedTenant("dup_biz_u", "dup_biz@workshop.jo", {
+            subscriptionStatus: "active",
+            planId: "business",
+            activatedAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+            subscriptionDays: 30,
+            activeUntil: null,
+            extraCustomTypesQuota: 0,
+          })
+        );
+        // مستخدم 4: حالة legacy غير مسوّاة لديها طلبا اشتراك قديمان pending بدون مؤشرات
+        await setDoc(
+          doc(db, "tenants", "dup_legacy_two_sub_u"),
+          makeLegacySeedTenant("dup_legacy_two_sub_u", "dup_legacy_sub@workshop.jo", {
+            subscriptionStatus: "pending_payment",
+            planId: "trial",
+            trialDays: 7,
+            activeUntil: null,
+            createdAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+          })
+        );
+        await setDoc(doc(db, "activation_requests", "req_legacy_sub_1"), {
+          tenantId: "dup_legacy_two_sub_u",
+          ownerUid: "dup_legacy_two_sub_u",
+          email: "dup_legacy_sub@workshop.jo",
+          workshopName: "ورشة قديمة",
+          phone: "0790000001",
+          planId: "pro",
+          billingCycle: "monthly",
+          cliqNote: "طلب قديم 1 بلا مؤشر",
+          status: "pending",
+          reviewedBy: "",
+          createdAt: Timestamp.fromMillis(nowMs - 7200_000),
+          updatedAt: Timestamp.fromMillis(nowMs - 7200_000),
+        });
+        await setDoc(doc(db, "activation_requests", "req_legacy_sub_2"), {
+          tenantId: "dup_legacy_two_sub_u",
+          ownerUid: "dup_legacy_two_sub_u",
+          email: "dup_legacy_sub@workshop.jo",
+          workshopName: "ورشة قديمة",
+          phone: "0790000001",
+          planId: "business",
+          billingCycle: "monthly",
+          cliqNote: "طلب قديم 2 بلا مؤشر",
+          status: "pending",
+          reviewedBy: "",
+          createdAt: Timestamp.fromMillis(nowMs - 3600_000),
+          updatedAt: Timestamp.fromMillis(nowMs - 3600_000),
+        });
+
+        // مستخدم 5: حالة legacy غير مسوّاة على business فعّال ولديها طلبا extra_types_addon قديمان pending بدون مؤشرات
+        await setDoc(
+          doc(db, "tenants", "dup_legacy_two_addon_u"),
+          makeLegacySeedTenant("dup_legacy_two_addon_u", "dup_legacy_addon@workshop.jo", {
+            subscriptionStatus: "active",
+            planId: "business",
+            activatedAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+            subscriptionDays: 30,
+            activeUntil: null,
+            extraCustomTypesQuota: 0,
+          })
+        );
+        await setDoc(doc(db, "activation_requests", "req_legacy_addon_1"), {
+          tenantId: "dup_legacy_two_addon_u",
+          ownerUid: "dup_legacy_two_addon_u",
+          email: "dup_legacy_addon@workshop.jo",
+          workshopName: "ورشة إضافات قديمة",
+          phone: "0790000001",
+          planId: "business",
+          billingCycle: "monthly",
+          cliqNote: "إضافة قديمة 1",
+          status: "pending",
+          reviewedBy: "",
+          requestType: "extra_types_addon",
+          extraTypesCount: 5,
+          addonPriceJod: 10,
+          createdAt: Timestamp.fromMillis(nowMs - 7200_000),
+          updatedAt: Timestamp.fromMillis(nowMs - 7200_000),
+        });
+        await setDoc(doc(db, "activation_requests", "req_legacy_addon_2"), {
+          tenantId: "dup_legacy_two_addon_u",
+          ownerUid: "dup_legacy_two_addon_u",
+          email: "dup_legacy_addon@workshop.jo",
+          workshopName: "ورشة إضافات قديمة",
+          phone: "0790000001",
+          planId: "business",
+          billingCycle: "monthly",
+          cliqNote: "إضافة قديمة 2",
+          status: "pending",
+          reviewedBy: "",
+          requestType: "extra_types_addon",
+          extraTypesCount: 5,
+          addonPriceJod: 10,
+          createdAt: Timestamp.fromMillis(nowMs - 3600_000),
+          updatedAt: Timestamp.fromMillis(nowMs - 3600_000),
+        });
+
+        // مستخدم 6: لديه طلبان (قديم غير مربوط + حالي مربوط بالمؤشر) لاختبار عدم مسح المؤشر أو تغيير pending_payment
+        await setDoc(
+          doc(db, "tenants", "dup_other_lock_u"),
+          makeSeedTenant("dup_other_lock_u", "dup_other@workshop.jo", {
+            subscriptionStatus: "pending_payment",
+            planId: "trial",
+            trialDays: 7,
+            activeUntil: null,
+            pendingSubRequestId: "req_lock_current",
+            createdAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+          })
+        );
+        await setDoc(doc(db, "activation_requests", "req_lock_older"), {
+          tenantId: "dup_other_lock_u",
+          ownerUid: "dup_other_lock_u",
+          email: "dup_other@workshop.jo",
+          workshopName: "ورشة اختبار",
+          phone: "0790000001",
+          planId: "starter",
+          billingCycle: "monthly",
+          cliqNote: "طلب أقدم",
+          status: "pending",
+          reviewedBy: "",
+          createdAt: Timestamp.fromMillis(nowMs - 3600_000),
+          updatedAt: Timestamp.fromMillis(nowMs - 3600_000),
+        });
+        await setDoc(doc(db, "activation_requests", "req_lock_current"), {
+          tenantId: "dup_other_lock_u",
+          ownerUid: "dup_other_lock_u",
+          email: "dup_other@workshop.jo",
+          workshopName: "ورشة اختبار",
+          phone: "0790000001",
+          planId: "pro",
+          billingCycle: "monthly",
+          cliqNote: "الطلب المربوط حالياً",
+          status: "pending",
+          reviewedBy: "",
+          createdAt: Timestamp.now(),
+          updatedAt: Timestamp.now(),
+        });
+
+        // مستخدم 7: تجربة منتهية بحالة pending_payment وطلب مربوط لاختبار مسار fallback في adminReviewActivationRequestWithDb
+        await setDoc(
+          doc(db, "tenants", "dup_fallback_u"),
+          makeSeedTenant("dup_fallback_u", "dup_fallback@workshop.jo", {
+            subscriptionStatus: "pending_payment",
+            planId: "trial",
+            trialDays: 7,
+            activeUntil: null,
+            pendingSubRequestId: "req_fallback_exp",
+            createdAt: Timestamp.fromMillis(nowMs - 10 * DAY_MS),
+          })
+        );
+        await setDoc(doc(db, "activation_requests", "req_fallback_exp"), {
+          tenantId: "dup_fallback_u",
+          ownerUid: "dup_fallback_u",
+          email: "dup_fallback@workshop.jo",
+          workshopName: "ورشة منتهية",
+          phone: "0790000001",
+          planId: "starter",
+          billingCycle: "monthly",
+          cliqNote: "حوالة مرفوضة",
+          status: "pending",
+          reviewedBy: "",
+          createdAt: Timestamp.now(),
+          updatedAt: Timestamp.now(),
+        });
+
+        // مستخدم 8: مؤشر يتيم يشير إلى مستند طلب مفقود (لم يعد موجوداً في activation_requests)
+        await setDoc(
+          doc(db, "tenants", "dup_orphan_u"),
+          makeSeedTenant("dup_orphan_u", "dup_orphan@workshop.jo", {
+            subscriptionStatus: "active",
+            planId: "business",
+            activatedAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+            subscriptionDays: 30,
+            activeUntil: null,
+            pendingSubRequestId: "req_ghost_missing_sub",
+            pendingAddonRequestId: "req_ghost_missing_addon",
+          })
+        );
+      });
+
+      const dupSubDb = asDb(
+        testEnv.authenticatedContext("dup_sub_u", {
+          email: "dup_sub@workshop.jo",
+          email_verified: true,
+        })
+      );
+      const dupConcDb = asDb(
+        testEnv.authenticatedContext("dup_conc_u", {
+          email: "dup_conc@workshop.jo",
+          email_verified: true,
+        })
+      );
+      const dupBizDb = asDb(
+        testEnv.authenticatedContext("dup_biz_u", {
+          email: "dup_biz@workshop.jo",
+          email_verified: true,
+        })
+      );
+      const dupLegacySubDb = asDb(
+        testEnv.authenticatedContext("dup_legacy_two_sub_u", {
+          email: "dup_legacy_sub@workshop.jo",
+          email_verified: true,
+        })
+      );
+      const dupLegacyAddonDb = asDb(
+        testEnv.authenticatedContext("dup_legacy_two_addon_u", {
+          email: "dup_legacy_addon@workshop.jo",
+          email_verified: true,
+        })
+      );
+      const dupOrphanDb = asDb(
+        testEnv.authenticatedContext("dup_orphan_u", {
+          email: "dup_orphan@workshop.jo",
+          email_verified: true,
+        })
+      );
+
+      // [1] إنشاء طلب اشتراك أول ذرياً -> نجاح
+      await assertSucceeds(
+        runTransaction(dupSubDb, async (tx) => {
+          tx.set(doc(dupSubDb, "activation_requests", "req_dup_sub_1"), makeSubReqPayload("dup_sub_u", "dup_sub@workshop.jo"));
+          tx.update(doc(dupSubDb, "tenants", "dup_sub_u"), {
+            subscriptionStatus: "pending_payment",
+            pendingSubRequestId: "req_dup_sub_1",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      // [2] & [3] رفض إنشاء طلب اشتراك ثانٍ أثناء وجود pending
+      for (const reqId of ["req_dup_sub_2", "req_dup_sub_3"]) {
+        await assertFails(
+          runTransaction(dupSubDb, async (tx) => {
+            tx.set(doc(dupSubDb, "activation_requests", reqId), makeSubReqPayload("dup_sub_u", "dup_sub@workshop.jo", "محاولة مكررة"));
+            tx.update(doc(dupSubDb, "tenants", "dup_sub_u"), {
+              subscriptionStatus: "pending_payment",
+              pendingSubRequestId: reqId,
+              updatedAt: serverTimestamp(),
+            });
+          })
+        );
+      }
+
+      // [4] اختبار تزامن فعلي بـ Promise.allSettled بدون أي شرط JS يمنع المعاملة الخاسرة من الوصول لقواعد Firestore!
+      const concResults = await Promise.allSettled([
+        runTransaction(dupConcDb, async (tx) => {
+          await tx.get(doc(dupConcDb, "tenants", "dup_conc_u"));
+          tx.set(doc(dupConcDb, "activation_requests", "req_conc_a"), makeSubReqPayload("dup_conc_u", "dup_conc@workshop.jo", "A"));
+          tx.update(doc(dupConcDb, "tenants", "dup_conc_u"), {
+            subscriptionStatus: "pending_payment",
+            pendingSubRequestId: "req_conc_a",
+            updatedAt: serverTimestamp(),
+          });
+        }),
+        runTransaction(dupConcDb, async (tx) => {
+          await tx.get(doc(dupConcDb, "tenants", "dup_conc_u"));
+          tx.set(doc(dupConcDb, "activation_requests", "req_conc_b"), makeSubReqPayload("dup_conc_u", "dup_conc@workshop.jo", "B"));
+          tx.update(doc(dupConcDb, "tenants", "dup_conc_u"), {
+            subscriptionStatus: "pending_payment",
+            pendingSubRequestId: "req_conc_b",
+            updatedAt: serverTimestamp(),
+          });
+        }),
+      ]);
+      const concSuccessCount = concResults.filter((r) => r.status === "fulfilled").length;
+      const concRejected = concResults.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+      if (concSuccessCount !== 1 || concRejected.length !== 1) {
+        throw new Error(`توقع نجاح معاملة واحدة فقط وفشل الثانية عبر قواعد Firestore، لكن: نجح=${concSuccessCount}, فشل=${concRejected.length}`);
+      }
+
+      // [5] استقلالية القفلين: مشترك business فعّال ينشئ طلب تجديد اشتراك + طلب حزمة أنواع إضافية -> كلاهما ينجح!
+      await assertSucceeds(
+        runTransaction(dupBizDb, async (tx) => {
+          tx.set(doc(dupBizDb, "activation_requests", "req_biz_renew_1"), makeSubReqPayload("dup_biz_u", "dup_biz@workshop.jo", "تجديد مبكر"));
+          tx.update(doc(dupBizDb, "tenants", "dup_biz_u"), {
+            pendingSubRequestId: "req_biz_renew_1",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+      await assertSucceeds(
+        runTransaction(dupBizDb, async (tx) => {
+          tx.set(doc(dupBizDb, "activation_requests", "req_biz_addon_1"), makeAddonReqPayload("dup_biz_u", "dup_biz@workshop.jo", "حزمة أولى"));
+          tx.update(doc(dupBizDb, "tenants", "dup_biz_u"), {
+            pendingAddonRequestId: "req_biz_addon_1",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      // [6] رفض طلب حزمة أنواع إضافية ثانٍ أثناء وجود pendingAddonRequestId معلّق
+      await assertFails(
+        runTransaction(dupBizDb, async (tx) => {
+          tx.set(doc(dupBizDb, "activation_requests", "req_biz_addon_2"), makeAddonReqPayload("dup_biz_u", "dup_biz@workshop.jo", "حزمة مكررة"));
+          tx.update(doc(dupBizDb, "tenants", "dup_biz_u"), {
+            pendingAddonRequestId: "req_biz_addon_2",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      // [6b] منع حذف أي طلب pending مربوط بمؤشر (أو غير مربوط) حتى من حساب المدير!
+      await assertFails(deleteDoc(doc(adminDb, "activation_requests", "req_dup_sub_1")));
+      await assertFails(deleteDoc(doc(adminDb, "activation_requests", "req_biz_addon_1")));
+      await assertFails(deleteDoc(doc(adminDb, "activation_requests", "req_lock_older")));
+
+      // [6c] تشديد تحديث المالك لطلبه المعلّق:
+      // رفض planId=trial أو owner_free أو باقة غير موجودة على طلب اشتراك، ورفض تغيير planId/billingCycle على طلب extra_types_addon
+      await assertFails(
+        updateDoc(doc(dupSubDb, "activation_requests", "req_dup_sub_1"), {
+          planId: "trial",
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(dupSubDb, "activation_requests", "req_dup_sub_1"), {
+          planId: "owner_free",
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(dupSubDb, "activation_requests", "req_dup_sub_1"), {
+          planId: "nonexistent_plan",
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(dupBizDb, "activation_requests", "req_biz_addon_1"), {
+          planId: "starter",
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(dupBizDb, "activation_requests", "req_biz_addon_1"), {
+          billingCycle: "yearly",
+          updatedAt: serverTimestamp(),
+        })
+      );
+      // السماح بتعديل cliqNote و phone على طلب الإضافة، وتعديل cliqNote و planId لباقة مدفوعة فعّالة على طلب الاشتراك
+      await assertSucceeds(
+        updateDoc(doc(dupBizDb, "activation_requests", "req_biz_addon_1"), {
+          cliqNote: "مرجع كليك محدث للإضافة",
+          phone: "0790000099",
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertSucceeds(
+        updateDoc(doc(dupSubDb, "activation_requests", "req_dup_sub_1"), {
+          cliqNote: "مرجع كليك محدث للاشتراك",
+          planId: "business",
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // [7] فك قفل pendingSubRequestId ذرياً عند موافقة المدير (مع رفض نسيان الفك) ثم السماح بطلب تجديد جديد لاحقاً
+      await assertFails(
+        runTransaction(adminDb, async (tx) => {
+          tx.update(doc(adminDb, "activation_requests", "req_dup_sub_1"), {
+            status: "approved",
+            reviewedBy: OWNER_UID,
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(doc(adminDb, "tenants", "dup_sub_u"), {
+            subscriptionStatus: "active",
+            planId: "business",
+            activatedAt: serverTimestamp(),
+            subscriptionDays: 30,
+            activeUntil: null,
+            extraCustomTypesQuota: 0,
+            adminNote: "بدون فك القفل",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+      await assertSucceeds(
+        runTransaction(adminDb, async (tx) => {
+          tx.update(doc(adminDb, "activation_requests", "req_dup_sub_1"), {
+            status: "approved",
+            reviewedBy: OWNER_UID,
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(doc(adminDb, "tenants", "dup_sub_u"), {
+            subscriptionStatus: "active",
+            planId: "business",
+            activatedAt: serverTimestamp(),
+            subscriptionDays: 30,
+            activeUntil: null,
+            extraCustomTypesQuota: 0,
+            pendingSubRequestId: "",
+            adminNote: "تأكيد دفع #1",
+            updatedAt: serverTimestamp(),
+          });
+          tx.set(doc(adminDb, "audit_logs", "log_dup_approve_1"), {
+            actorUid: OWNER_UID,
+            actorEmail: OWNER_EMAIL,
+            action: "approve_payment_request",
+            targetTenantId: "dup_sub_u",
+            details: "موافقة وفك القفل",
+            beforeState: "",
+            afterState: "",
+            createdAt: serverTimestamp(),
+          });
+        })
+      );
+      // بعد الموافقة وفك المؤشر: يُسمح للمدير بحذف الطلب المنتهي (ولم يعد مربوطاً بأي مؤشر)
+      await assertSucceeds(deleteDoc(doc(adminDb, "activation_requests", "req_dup_sub_1")));
+
+      // بعد فك القفل: يمكن للمستخدم إنشاء طلب تجديد جديد
+      await assertSucceeds(
+        runTransaction(dupSubDb, async (tx) => {
+          tx.set(doc(dupSubDb, "activation_requests", "req_dup_sub_renew"), makeSubReqPayload("dup_sub_u", "dup_sub@workshop.jo", "تجديد"));
+          tx.update(doc(dupSubDb, "tenants", "dup_sub_u"), {
+            pendingSubRequestId: "req_dup_sub_renew",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      // [8] فك قفل pendingSubRequestId ذرياً عند رفض المدير (لطلب التجديد المبكر) ثم السماح بطلب جديد
+      await assertSucceeds(
+        runTransaction(adminDb, async (tx) => {
+          tx.update(doc(adminDb, "activation_requests", "req_dup_sub_renew"), {
+            status: "rejected",
+            reviewedBy: OWNER_UID,
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(doc(adminDb, "tenants", "dup_sub_u"), {
+            pendingSubRequestId: "",
+            adminNote: "رفض طلب التجديد",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+      await assertSucceeds(
+        runTransaction(dupSubDb, async (tx) => {
+          tx.set(doc(dupSubDb, "activation_requests", "req_dup_sub_after_rej"), makeSubReqPayload("dup_sub_u", "dup_sub@workshop.jo", "بعد الرفض"));
+          tx.update(doc(dupSubDb, "tenants", "dup_sub_u"), {
+            pendingSubRequestId: "req_dup_sub_after_rej",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      // [9] فك قفل pendingAddonRequestId عند الرفض ثم إعادة الطلب وفكه عند الموافقة (مع بقاء pendingSubRequestId على dup_biz_u دون مساس!)
+      await assertSucceeds(
+        runTransaction(adminDb, async (tx) => {
+          tx.update(doc(adminDb, "activation_requests", "req_biz_addon_1"), {
+            status: "rejected",
+            reviewedBy: OWNER_UID,
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(doc(adminDb, "tenants", "dup_biz_u"), {
+            pendingAddonRequestId: "",
+            adminNote: "رفض الحزمة الأولى",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+      const bizAfterAddonRej = await assertSucceeds(getDoc(doc(adminDb, "tenants", "dup_biz_u")));
+      if (bizAfterAddonRej.data()?.pendingSubRequestId !== "req_biz_renew_1") {
+        throw new Error("لا يجوز مسح pendingSubRequestId عند رفض طلب الحزمة الإضافية");
+      }
+      await assertSucceeds(
+        runTransaction(dupBizDb, async (tx) => {
+          tx.set(doc(dupBizDb, "activation_requests", "req_biz_addon_ok2"), makeAddonReqPayload("dup_biz_u", "dup_biz@workshop.jo", "حزمة مقبولة"));
+          tx.update(doc(dupBizDb, "tenants", "dup_biz_u"), {
+            pendingAddonRequestId: "req_biz_addon_ok2",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+      await assertSucceeds(
+        runTransaction(adminDb, async (tx) => {
+          tx.update(doc(adminDb, "activation_requests", "req_biz_addon_ok2"), {
+            status: "approved",
+            reviewedBy: OWNER_UID,
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(doc(adminDb, "tenants", "dup_biz_u"), {
+            extraCustomTypesQuota: 5,
+            pendingAddonRequestId: "",
+            adminNote: "تأكيد الحزمة",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      // [10] رفض طلب قديم غير مربوط مع وجود طلب أحدث مربوط (req_lock_current):
+      // أ) قواعد Firestore ترفض مسح مؤشر الطلب الحالي أو إخراج الحساب من pending_payment ما دام req_lock_current ما زال pending!
+      await assertFails(
+        runTransaction(adminDb, async (tx) => {
+          tx.update(doc(adminDb, "activation_requests", "req_lock_older"), {
+            status: "rejected",
+            reviewedBy: OWNER_UID,
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(doc(adminDb, "tenants", "dup_other_lock_u"), {
+            pendingSubRequestId: "",
+            adminNote: "محاولة مسح مؤشر طلب آخر",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+      await assertFails(
+        runTransaction(adminDb, async (tx) => {
+          tx.update(doc(adminDb, "activation_requests", "req_lock_older"), {
+            status: "rejected",
+            reviewedBy: OWNER_UID,
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(doc(adminDb, "tenants", "dup_other_lock_u"), {
+            subscriptionStatus: "trialing",
+            adminNote: "محاولة إخراج pending_payment بينما الطلب الأحدث ما زال pending",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+      // ب) استدعاء adminReviewActivationRequestWithDb الفعلي لرفض req_lock_older:
+      // ينجح ويُبقي subscriptionStatus == "pending_payment" و pendingSubRequestId == "req_lock_current"!
+      const olderReqDoc: ActivationRequestDoc = {
+        id: "req_lock_older",
+        tenantId: "dup_other_lock_u",
+        ownerUid: "dup_other_lock_u",
+        email: "dup_other@workshop.jo",
+        workshopName: "ورشة اختبار",
+        phone: "0790000001",
+        planId: "starter",
+        billingCycle: "monthly",
+        cliqNote: "طلب أقدم",
+        status: "pending",
+        reviewedBy: "",
+        createdAt: null,
+        updatedAt: null,
+      };
+      await assertSucceeds(adminReviewActivationRequestWithDb(adminDb, adminActor, olderReqDoc, "rejected", 30));
+      const otherLockSnap = await assertSucceeds(getDoc(doc(adminDb, "tenants", "dup_other_lock_u")));
+      const olderAfterSnap = await assertSucceeds(getDoc(doc(adminDb, "activation_requests", "req_lock_older")));
+      if (
+        olderAfterSnap.data()?.status !== "rejected" ||
+        otherLockSnap.data()?.pendingSubRequestId !== "req_lock_current" ||
+        otherLockSnap.data()?.subscriptionStatus !== "pending_payment"
+      ) {
+        throw new Error(
+          `فشل الحفاظ على pending_payment أو المؤشر الحالي: status=${otherLockSnap.data()?.subscriptionStatus}, ptr=${otherLockSnap.data()?.pendingSubRequestId}`
+        );
+      }
+
+      // [10b] اختبار مسار fallback الحقيقي في adminReviewActivationRequestWithDb (تجربة منتهية في pending_payment):
+      const fallbackReqDoc: ActivationRequestDoc = {
+        id: "req_fallback_exp",
+        tenantId: "dup_fallback_u",
+        ownerUid: "dup_fallback_u",
+        email: "dup_fallback@workshop.jo",
+        workshopName: "ورشة منتهية",
+        phone: "0790000001",
+        planId: "starter",
+        billingCycle: "monthly",
+        cliqNote: "حوالة مرفوضة",
+        status: "pending",
+        reviewedBy: "",
+        createdAt: null,
+        updatedAt: null,
+      };
+      await assertSucceeds(adminReviewActivationRequestWithDb(adminDb, adminActor, fallbackReqDoc, "rejected", 30));
+      const fbTenantSnap = await assertSucceeds(getDoc(doc(adminDb, "tenants", "dup_fallback_u")));
+      const fbReqSnap = await assertSucceeds(getDoc(doc(adminDb, "activation_requests", "req_fallback_exp")));
+      if (
+        fbReqSnap.data()?.status !== "rejected" ||
+        fbTenantSnap.data()?.subscriptionStatus !== "expired" ||
+        fbTenantSnap.data()?.pendingSubRequestId !== ""
+      ) {
+        throw new Error(
+          `فشل مسار fallback في adminReviewActivationRequestWithDb: req=${fbReqSnap.data()?.status}, tenantStatus=${fbTenantSnap.data()?.subscriptionStatus}, ptr=${fbTenantSnap.data()?.pendingSubRequestId}`
+        );
+      }
+
+      // [11] رفض تعديل المستخدم لـ pendingSubRequestId / pendingAddonRequestId / requestLocksReconciled أو تصعيد planId/role
+      await assertFails(
+        updateDoc(doc(dupSubDb, "tenants", "dup_sub_u"), {
+          pendingSubRequestId: "",
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(dupBizDb, "tenants", "dup_biz_u"), {
+          pendingAddonRequestId: "forged_id",
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(dupSubDb, "tenants", "dup_sub_u"), {
+          pendingSubRequestId: "req_dup_sub_after_rej",
+          role: "admin",
+          planId: "business",
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(dupLegacySubDb, "tenants", "dup_legacy_two_sub_u"), {
+          requestLocksReconciled: true,
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(dupLegacyAddonDb, "tenants", "dup_legacy_two_addon_u"), {
+          requestLocksReconciled: true,
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // [12] رفض تغيير المستخدم لحالة طلبه إلى approved أو rejected
+      await assertFails(
+        updateDoc(doc(dupSubDb, "activation_requests", "req_dup_sub_after_rej"), {
+          status: "approved",
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(dupSubDb, "activation_requests", "req_dup_sub_after_rej"), {
+          status: "rejected",
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // [13] رفض إنشاء طلب بمؤشر لا يطابق requestId أو ربط نوع بمؤشر النوع الآخر
+      await assertFails(
+        runTransaction(dupBizDb, async (tx) => {
+          tx.set(doc(dupBizDb, "activation_requests", "req_mismatch_1"), makeAddonReqPayload("dup_biz_u", "dup_biz@workshop.jo"));
+          tx.update(doc(dupBizDb, "tenants", "dup_biz_u"), {
+            pendingAddonRequestId: "req_mismatch_OTHER",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+      await assertFails(
+        runTransaction(dupBizDb, async (tx) => {
+          tx.set(doc(dupBizDb, "activation_requests", "req_crosstype_1"), makeAddonReqPayload("dup_biz_u", "dup_biz@workshop.jo"));
+          tx.update(doc(dupBizDb, "tenants", "dup_biz_u"), {
+            pendingSubRequestId: "req_crosstype_1",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      // [14] سيناريو طلبا اشتراك قديمان pending دون مؤشرات + T-BindLegacy (رفض الاستبدال من req_1 إلى req_2!) + رفض طلب ثالث حتى بعد البتّ في أحدهما أو تمديد التجربة A3!
+      // أ) قبل التسوية: رفض إنشاء طلب ثالث مباشرة
+      await assertFails(
+        runTransaction(dupLegacySubDb, async (tx) => {
+          tx.set(doc(dupLegacySubDb, "activation_requests", "req_legacy_sub_3_a"), makeSubReqPayload("dup_legacy_two_sub_u", "dup_legacy_sub@workshop.jo"));
+          tx.update(doc(dupLegacySubDb, "tenants", "dup_legacy_two_sub_u"), {
+            subscriptionStatus: "pending_payment",
+            pendingSubRequestId: "req_legacy_sub_3_a",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+      // ب) ربط رتيب آمن للطلب القديم الأول req_legacy_sub_1 -> نجاح
+      await assertSucceeds(
+        updateDoc(doc(dupLegacySubDb, "tenants", "dup_legacy_two_sub_u"), {
+          pendingSubRequestId: "req_legacy_sub_1",
+          updatedAt: serverTimestamp(),
+        })
+      );
+      // ج) رفض مسح المؤشر إلى "" ورفض استبداله بطلب قديم ثانٍ req_legacy_sub_2!
+      await assertFails(
+        updateDoc(doc(dupLegacySubDb, "tenants", "dup_legacy_two_sub_u"), {
+          pendingSubRequestId: "",
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(dupLegacySubDb, "tenants", "dup_legacy_two_sub_u"), {
+          pendingSubRequestId: "req_legacy_sub_2",
+          updatedAt: serverTimestamp(),
+        })
+      );
+      // د) يرفض المدير req_legacy_sub_1 (فيُفرَّغ pendingSubRequestId وتتحول الحالة من pending_payment إلى trialing)
+      //    أو يمدّد التجربة عبر A3 -> رغم تغير subscriptionStatus، يظل إنشاء طلب ثالث مرفوضاً بالكامل من Security Rules لأن requestLocksReconciled !== true!
+      await assertSucceeds(
+        runTransaction(adminDb, async (tx) => {
+          tx.update(doc(adminDb, "activation_requests", "req_legacy_sub_1"), {
+            status: "rejected",
+            reviewedBy: OWNER_UID,
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(doc(adminDb, "tenants", "dup_legacy_two_sub_u"), {
+            subscriptionStatus: "trialing",
+            pendingSubRequestId: "",
+            adminNote: "رفض الطلب القديم 1",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+      await assertFails(
+        runTransaction(dupLegacySubDb, async (tx) => {
+          tx.set(doc(dupLegacySubDb, "activation_requests", "req_legacy_sub_3_after_rej"), makeSubReqPayload("dup_legacy_two_sub_u", "dup_legacy_sub@workshop.jo"));
+          tx.update(doc(dupLegacySubDb, "tenants", "dup_legacy_two_sub_u"), {
+            subscriptionStatus: "pending_payment",
+            pendingSubRequestId: "req_legacy_sub_3_after_rej",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+      // هـ) حتى بعد موافقة المدير (A1) على req_legacy_sub_1 (أو تمديد التجربة A3) لا تُفتح الثغرة للحساب غير المسوّى!
+      await assertSucceeds(
+        updateDoc(doc(adminDb, "tenants", "dup_legacy_two_sub_u"), {
+          subscriptionStatus: "trialing",
+          trialExtendedAt: serverTimestamp(),
+          trialExtensionDays: 7,
+          adminNote: "تمديد تجربة لحساب غير مسوّى",
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        runTransaction(dupLegacySubDb, async (tx) => {
+          tx.set(doc(dupLegacySubDb, "activation_requests", "req_legacy_sub_3_after_a3"), makeSubReqPayload("dup_legacy_two_sub_u", "dup_legacy_sub@workshop.jo"));
+          tx.update(doc(dupLegacySubDb, "tenants", "dup_legacy_two_sub_u"), {
+            subscriptionStatus: "pending_payment",
+            pendingSubRequestId: "req_legacy_sub_3_after_a3",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+      // و) تسوية المدير عبر الفرع A4 (مع ربط الطلب القديم الثاني الباقي req_legacy_sub_2) -> يظل الطلب الثالث مرفوضاً حتى يُبتّ في الثاني!
+      await assertSucceeds(
+        adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "dup_legacy_two_sub_u", {
+          bindSubRequestId: "req_legacy_sub_2",
+          note: "تسوية وربط الطلب القديم الثاني",
+        })
+      );
+      await assertFails(
+        runTransaction(dupLegacySubDb, async (tx) => {
+          tx.set(doc(dupLegacySubDb, "activation_requests", "req_legacy_sub_3_still_locked"), makeSubReqPayload("dup_legacy_two_sub_u", "dup_legacy_sub@workshop.jo"));
+          tx.update(doc(dupLegacySubDb, "tenants", "dup_legacy_two_sub_u"), {
+            subscriptionStatus: "pending_payment",
+            pendingSubRequestId: "req_legacy_sub_3_still_locked",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      // [14b] سيناريو طلبا extra_types_addon قديمان pending دون مؤشرات:
+      // أ) محاولة إنشاء طلب إضافة ثالث باستدعاء SDK مباشر -> مرفوضة تماماً من Security Rules (بوابة requestLocksReconciled)!
+      await assertFails(
+        runTransaction(dupLegacyAddonDb, async (tx) => {
+          tx.set(doc(dupLegacyAddonDb, "activation_requests", "req_legacy_addon_3_direct"), makeAddonReqPayload("dup_legacy_two_addon_u", "dup_legacy_addon@workshop.jo"));
+          tx.update(doc(dupLegacyAddonDb, "tenants", "dup_legacy_two_addon_u"), {
+            pendingAddonRequestId: "req_legacy_addon_3_direct",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+      // ب) ربط رتيب آمن لطلب الإضافة القديم الأول req_legacy_addon_1 -> نجاح، ثم رفض استبداله بـ req_legacy_addon_2 أو مسحه!
+      await assertSucceeds(
+        updateDoc(doc(dupLegacyAddonDb, "tenants", "dup_legacy_two_addon_u"), {
+          pendingAddonRequestId: "req_legacy_addon_1",
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(dupLegacyAddonDb, "tenants", "dup_legacy_two_addon_u"), {
+          pendingAddonRequestId: "req_legacy_addon_2",
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(dupLegacyAddonDb, "tenants", "dup_legacy_two_addon_u"), {
+          pendingAddonRequestId: "",
+          updatedAt: serverTimestamp(),
+        })
+      );
+      // ج) حتى بعد رفض المدير للطلب الأول req_legacy_addon_1، يبقى إنشاء طلب إضافة ثالث مرفوضاً قبل تسوية الحساب!
+      await assertSucceeds(
+        runTransaction(adminDb, async (tx) => {
+          tx.update(doc(adminDb, "activation_requests", "req_legacy_addon_1"), {
+            status: "rejected",
+            reviewedBy: OWNER_UID,
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(doc(adminDb, "tenants", "dup_legacy_two_addon_u"), {
+            pendingAddonRequestId: "",
+            adminNote: "رفض الإضافة القديمة 1",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+      await assertFails(
+        runTransaction(dupLegacyAddonDb, async (tx) => {
+          tx.set(doc(dupLegacyAddonDb, "activation_requests", "req_legacy_addon_3_after_rej"), makeAddonReqPayload("dup_legacy_two_addon_u", "dup_legacy_addon@workshop.jo"));
+          tx.update(doc(dupLegacyAddonDb, "tenants", "dup_legacy_two_addon_u"), {
+            pendingAddonRequestId: "req_legacy_addon_3_after_rej",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      // [15] المؤشر اليتيم (مستند طلب مفقود):
+      // أ) منع المستخدم من فك المؤشر اليتيم أو إنشاء طلب فوقه
+      await assertFails(
+        updateDoc(doc(dupOrphanDb, "tenants", "dup_orphan_u"), {
+          pendingSubRequestId: "",
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(dupOrphanDb, "tenants", "dup_orphan_u"), {
+          pendingAddonRequestId: "",
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        runTransaction(dupOrphanDb, async (tx) => {
+          tx.set(doc(dupOrphanDb, "activation_requests", "req_orphan_bypass"), makeSubReqPayload("dup_orphan_u", "dup_orphan@workshop.jo"));
+          tx.update(doc(dupOrphanDb, "tenants", "dup_orphan_u"), {
+            pendingSubRequestId: "req_orphan_bypass",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+      // ب) معالجة المؤشر اليتيم عبر مسار المدير المصرح به فقط (adminClearOrphanedRequestLockWithDb) -> نجاح، وبعدها يستطيع المستخدم إنشاء طلب جديد!
+      await assertSucceeds(adminClearOrphanedRequestLockWithDb(adminDb, adminActor, "dup_orphan_u", "subscription"));
+      await assertSucceeds(adminClearOrphanedRequestLockWithDb(adminDb, adminActor, "dup_orphan_u", "extra_types_addon"));
+      // ج) التأكد أن مسار المدير يرفض (خادمياً وتطبيقياً) فك مؤشر يشير إلى طلب pending حي!
+      await assertFails(
+        updateDoc(doc(adminDb, "tenants", "dup_sub_u"), {
+          pendingSubRequestId: "",
+          adminNote: "محاولة فك مؤشر لطلب حي",
+          updatedAt: serverTimestamp(),
+        })
+      );
+      // د) بعد تحرير المؤشر اليتيم من المدير، يستطيع dup_orphan_u إنشاء طلب جديد بنجاح
+      await assertSucceeds(
+        runTransaction(dupOrphanDb, async (tx) => {
+          tx.set(doc(dupOrphanDb, "activation_requests", "req_orphan_recovered"), makeSubReqPayload("dup_orphan_u", "dup_orphan@workshop.jo"));
+          tx.update(doc(dupOrphanDb, "tenants", "dup_orphan_u"), {
+            pendingSubRequestId: "req_orphan_recovered",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      // [16] توافق المدير مع الطلب القديم بعد التسوية + بقاء سجل audit_logs غير قابل للتعديل أو الحذف
+      await assertSucceeds(
+        runTransaction(adminDb, async (tx) => {
+          tx.update(doc(adminDb, "activation_requests", "req_legacy_sub_2"), {
+            status: "approved",
+            reviewedBy: OWNER_UID,
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(doc(adminDb, "tenants", "dup_legacy_two_sub_u"), {
+            subscriptionStatus: "active",
+            planId: "business",
+            activatedAt: serverTimestamp(),
+            subscriptionDays: 30,
+            activeUntil: null,
+            extraCustomTypesQuota: 0,
+            pendingSubRequestId: "",
+            adminNote: "تفعيل الطلب القديم الثاني بعد التسوية",
+            updatedAt: serverTimestamp(),
+          });
+          tx.set(doc(adminDb, "audit_logs", "log_legacy_ok"), {
+            actorUid: OWNER_UID,
+            actorEmail: OWNER_EMAIL,
+            action: "approve_payment_request",
+            targetTenantId: "dup_legacy_two_sub_u",
+            details: "توافق كامل مع الطلبات القديمة بعد التسوية",
+            beforeState: "",
+            afterState: "",
+            createdAt: serverTimestamp(),
+          });
+        })
+      );
+      await assertFails(
+        updateDoc(doc(adminDb, "audit_logs", "log_legacy_ok"), {
+          details: "تلاعب",
+        })
+      );
+      await assertFails(deleteDoc(doc(adminDb, "audit_logs", "log_legacy_ok")));
+    });
+
+    // 23. اختبارات جاهزية انتقال وتسوية الحسابات القديمة (Legacy Tenant Migration Readiness) الشاملة ضد محاكي Firestore الحقيقي
+    await runCase("جاهزية تسوية الحسابات القديمة (Legacy Migration Readiness): جميع السيناريوهات الـ15 + الذرية + الدفعات 10 + الإيقاف + إعادة الفاشل فقط", async () => {
+      const nowMs = Date.now();
+      const adminActor = { uid: OWNER_UID, email: OWNER_EMAIL };
+      const adminDb = asDb(
+        testEnv.authenticatedContext(OWNER_UID, {
+          email: OWNER_EMAIL,
+          email_verified: true,
+        })
+      );
+
+      const mkLegacyReq = (
+        id: string,
+        uid: string,
+        email: string,
+        overrides: Record<string, unknown> = {}
+      ) => ({
+        tenantId: uid,
+        ownerUid: uid,
+        email,
+        workshopName: `ورشة ${uid}`,
+        phone: "0790000001",
+        planId: "pro",
+        billingCycle: "monthly",
+        cliqNote: `حوالة ${id}`,
+        status: "pending",
+        reviewedBy: "",
+        createdAt: Timestamp.fromMillis(nowMs - 3 * DAY_MS),
+        updatedAt: Timestamp.fromMillis(nowMs - 3 * DAY_MS),
+        ...overrides,
+      });
+
+      const countAuditLogsForTenant = async (tid: string): Promise<number> => {
+        const snap = await getDocs(
+          query(collection(adminDb, "audit_logs"), where("targetTenantId", "==", tid))
+        );
+        return snap.size;
+      };
+
+      const loadFreshInventoryForUids = async (uids: string[]) => {
+        const tenantSnaps = await Promise.all(
+          uids.map((uid) => getDoc(doc(adminDb, "tenants", uid)))
+        );
+        const tenants: TenantAccount[] = tenantSnaps
+          .filter((s) => s.exists())
+          .map((s) => s.data() as TenantAccount);
+        const reqSnap = await getDocs(collection(adminDb, "activation_requests"));
+        const allReqs: ActivationRequestDoc[] = reqSnap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<ActivationRequestDoc, "id">),
+        }));
+        return buildMigrationInventory(tenants, allReqs);
+      };
+
+      // تهيئة جميع حسابات الاختبار عبر محاكي Firestore مباشرة (يحاكي حالة بيانات قديمة قبل التسوية)
+      const allMigUids: string[] = [
+        "mig_zero",
+        "mig_one_sub",
+        "mig_one_addon",
+        "mig_dup_sub",
+        "mig_dup_addon",
+        "mig_pp_with_req",
+        "mig_pp_stale",
+        "mig_orphan_missing",
+        "mig_orphan_terminal",
+        "mig_orphan_mismatch",
+        "mig_live_ptr",
+        "mig_mid_fail",
+        ...Array.from({ length: 10 }, (_, i) => `mig_b_${i}`),
+        ...Array.from({ length: 6 }, (_, i) => `mig_stop_${i}`),
+        "mig_rf_ok",
+        "mig_rf_skip",
+        "mig_rf_transient",
+        "mig_rf_live_err",
+      ];
+
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const db = asDb(ctx);
+        // 1) حساب قديم بلا طلبات معلقة
+        await setDoc(
+          doc(db, "tenants", "mig_zero"),
+          makeSeedTenant("mig_zero", "mig_zero@w.jo", {
+            subscriptionStatus: "active",
+            planId: "business",
+            activatedAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+            subscriptionDays: 30,
+            activeUntil: null,
+            requestLocksReconciled: false,
+          })
+        );
+        // 2) حساب قديم بطلب اشتراك واحد غير مربوط
+        await setDoc(
+          doc(db, "tenants", "mig_one_sub"),
+          makeSeedTenant("mig_one_sub", "mig_one_sub@w.jo", {
+            subscriptionStatus: "trialing",
+            planId: "trial",
+            requestLocksReconciled: false,
+          })
+        );
+        await setDoc(
+          doc(db, "activation_requests", "mig_req_one_sub"),
+          mkLegacyReq("mig_req_one_sub", "mig_one_sub", "mig_one_sub@w.jo")
+        );
+        // 3) حساب قديم بطلب إضافة واحد غير مربوط
+        await setDoc(
+          doc(db, "tenants", "mig_one_addon"),
+          makeSeedTenant("mig_one_addon", "mig_one_addon@w.jo", {
+            subscriptionStatus: "active",
+            planId: "business",
+            activatedAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+            subscriptionDays: 30,
+            activeUntil: null,
+            requestLocksReconciled: false,
+          })
+        );
+        await setDoc(
+          doc(db, "activation_requests", "mig_req_one_addon"),
+          mkLegacyReq("mig_req_one_addon", "mig_one_addon", "mig_one_addon@w.jo", {
+            planId: "business",
+            requestType: "extra_types_addon",
+            extraTypesCount: 5,
+            addonPriceJod: 10,
+          })
+        );
+        // 4) حساب بطلبات اشتراك مكررة وحساب بطلبات إضافة مكررة
+        await setDoc(
+          doc(db, "tenants", "mig_dup_sub"),
+          makeSeedTenant("mig_dup_sub", "mig_dup_sub@w.jo", {
+            subscriptionStatus: "trialing",
+            planId: "trial",
+            requestLocksReconciled: false,
+          })
+        );
+        await setDoc(
+          doc(db, "activation_requests", "mig_req_dup_sub_1"),
+          mkLegacyReq("mig_req_dup_sub_1", "mig_dup_sub", "mig_dup_sub@w.jo")
+        );
+        await setDoc(
+          doc(db, "activation_requests", "mig_req_dup_sub_2"),
+          mkLegacyReq("mig_req_dup_sub_2", "mig_dup_sub", "mig_dup_sub@w.jo")
+        );
+        await setDoc(
+          doc(db, "tenants", "mig_dup_addon"),
+          makeSeedTenant("mig_dup_addon", "mig_dup_addon@w.jo", {
+            subscriptionStatus: "active",
+            planId: "business",
+            activatedAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+            subscriptionDays: 30,
+            activeUntil: null,
+            requestLocksReconciled: false,
+          })
+        );
+        await setDoc(
+          doc(db, "activation_requests", "mig_req_dup_addon_1"),
+          mkLegacyReq("mig_req_dup_addon_1", "mig_dup_addon", "mig_dup_addon@w.jo", {
+            planId: "business",
+            requestType: "extra_types_addon",
+            extraTypesCount: 5,
+            addonPriceJod: 10,
+          })
+        );
+        await setDoc(
+          doc(db, "activation_requests", "mig_req_dup_addon_2"),
+          mkLegacyReq("mig_req_dup_addon_2", "mig_dup_addon", "mig_dup_addon@w.jo", {
+            planId: "business",
+            requestType: "extra_types_addon",
+            extraTypesCount: 5,
+            addonPriceJod: 10,
+          })
+        );
+        // 5a) حساب pending_payment مع طلب اشتراك معلّق حي غير مربوط
+        await setDoc(
+          doc(db, "tenants", "mig_pp_with_req"),
+          makeSeedTenant("mig_pp_with_req", "mig_pp_with_req@w.jo", {
+            subscriptionStatus: "pending_payment",
+            planId: "trial",
+            requestLocksReconciled: false,
+          })
+        );
+        await setDoc(
+          doc(db, "activation_requests", "mig_req_pp_live"),
+          mkLegacyReq("mig_req_pp_live", "mig_pp_with_req", "mig_pp_with_req@w.jo")
+        );
+        // 5b) حساب pending_payment عالق بلا أي طلب حي (تجربة منتهية منذ 20 يوماً -> يجب fallback خادمي إلى expired)
+        await setDoc(
+          doc(db, "tenants", "mig_pp_stale"),
+          makeSeedTenant("mig_pp_stale", "mig_pp_stale@w.jo", {
+            subscriptionStatus: "pending_payment",
+            planId: "trial",
+            trialDays: 7,
+            activeUntil: null,
+            createdAt: Timestamp.fromMillis(nowMs - 20 * DAY_MS),
+            pendingSubRequestId: "mig_ghost_req_pp",
+            requestLocksReconciled: false,
+          })
+        );
+        // 6) مؤشرات يتيمة: مفقود + منتهٍ (approved) + غير متطابق (لمستأجر آخر)
+        await setDoc(
+          doc(db, "tenants", "mig_orphan_missing"),
+          makeSeedTenant("mig_orphan_missing", "mig_om@w.jo", {
+            subscriptionStatus: "active",
+            planId: "business",
+            activatedAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+            subscriptionDays: 30,
+            activeUntil: null,
+            pendingSubRequestId: "req_does_not_exist_999",
+            requestLocksReconciled: true,
+          })
+        );
+        await setDoc(
+          doc(db, "tenants", "mig_orphan_terminal"),
+          makeSeedTenant("mig_orphan_terminal", "mig_ot@w.jo", {
+            subscriptionStatus: "active",
+            planId: "business",
+            activatedAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+            subscriptionDays: 30,
+            activeUntil: null,
+            pendingAddonRequestId: "mig_req_already_approved",
+            requestLocksReconciled: false,
+          })
+        );
+        await setDoc(
+          doc(db, "activation_requests", "mig_req_already_approved"),
+          mkLegacyReq("mig_req_already_approved", "mig_orphan_terminal", "mig_ot@w.jo", {
+            planId: "business",
+            requestType: "extra_types_addon",
+            extraTypesCount: 5,
+            addonPriceJod: 10,
+            status: "approved",
+            reviewedBy: OWNER_UID,
+          })
+        );
+        await setDoc(
+          doc(db, "tenants", "mig_orphan_mismatch"),
+          makeSeedTenant("mig_orphan_mismatch", "mig_omm@w.jo", {
+            subscriptionStatus: "active",
+            planId: "pro",
+            activatedAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+            subscriptionDays: 30,
+            activeUntil: null,
+            pendingSubRequestId: "mig_req_one_sub", // ينتمي لمستأجر آخر!
+            requestLocksReconciled: true,
+          })
+        );
+        // 7) حساب بمؤشر حي يشير لطلب pending فعلي
+        await setDoc(
+          doc(db, "tenants", "mig_live_ptr"),
+          makeSeedTenant("mig_live_ptr", "mig_live_ptr@w.jo", {
+            subscriptionStatus: "trialing",
+            planId: "trial",
+            pendingSubRequestId: "mig_req_live_only",
+            requestLocksReconciled: false,
+          })
+        );
+        await setDoc(
+          doc(db, "activation_requests", "mig_req_live_only"),
+          mkLegacyReq("mig_req_live_only", "mig_live_ptr", "mig_live_ptr@w.jo")
+        );
+        // 8) حساب لاختبار الفشل في منتصف التنفيذ
+        await setDoc(
+          doc(db, "tenants", "mig_mid_fail"),
+          makeSeedTenant("mig_mid_fail", "mig_mid_fail@w.jo", {
+            subscriptionStatus: "active",
+            planId: "pro",
+            activatedAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+            subscriptionDays: 30,
+            activeUntil: null,
+            requestLocksReconciled: false,
+          })
+        );
+        // 9) 10 حسابات لاختبار الدفعة الكاملة
+        for (let i = 0; i < 10; i++) {
+          await setDoc(
+            doc(db, "tenants", `mig_b_${i}`),
+            makeSeedTenant(`mig_b_${i}`, `mig_b_${i}@w.jo`, {
+              subscriptionStatus: "trialing",
+              planId: "trial",
+              requestLocksReconciled: false,
+            })
+          );
+        }
+        // 10) 6 حسابات لاختبار إيقاف الدفعة في المنتصف
+        for (let i = 0; i < 6; i++) {
+          await setDoc(
+            doc(db, "tenants", `mig_stop_${i}`),
+            makeSeedTenant(`mig_stop_${i}`, `mig_stop_${i}@w.jo`, {
+              subscriptionStatus: "trialing",
+              planId: "trial",
+              requestLocksReconciled: false,
+            })
+          );
+        }
+        // 11) 4 حسابات لاختبار إعادة محاولة الفاشل فقط
+        await setDoc(
+          doc(db, "tenants", "mig_rf_ok"),
+          makeSeedTenant("mig_rf_ok", "mig_rf_ok@w.jo", {
+            subscriptionStatus: "trialing",
+            planId: "trial",
+            requestLocksReconciled: false,
+          })
+        );
+        await setDoc(
+          doc(db, "tenants", "mig_rf_skip"),
+          makeSeedTenant("mig_rf_skip", "mig_rf_skip@w.jo", {
+            subscriptionStatus: "trialing",
+            planId: "trial",
+            requestLocksReconciled: true,
+          })
+        );
+        await setDoc(
+          doc(db, "tenants", "mig_rf_transient"),
+          makeSeedTenant("mig_rf_transient", "mig_rf_transient@w.jo", {
+            subscriptionStatus: "trialing",
+            planId: "trial",
+            requestLocksReconciled: false,
+          })
+        );
+        await setDoc(
+          doc(db, "tenants", "mig_rf_live_err"),
+          makeSeedTenant("mig_rf_live_err", "mig_rf_live_err@w.jo", {
+            subscriptionStatus: "trialing",
+            planId: "trial",
+            pendingSubRequestId: "mig_req_rf_live",
+            requestLocksReconciled: false,
+          })
+        );
+        await setDoc(
+          doc(db, "activation_requests", "mig_req_rf_live"),
+          mkLegacyReq("mig_req_rf_live", "mig_rf_live_err", "mig_rf_live_err@w.jo")
+        );
+      });
+
+      const inv0 = await loadFreshInventoryForUids(allMigUids);
+      if (inv0.byTenantId["mig_zero"].category !== "safe_reconcile") {
+        throw new Error("mig_zero يجب أن يُصنف safe_reconcile");
+      }
+      if (inv0.byTenantId["mig_one_sub"].category !== "safe_reconcile" || !inv0.byTenantId["mig_one_sub"].hasMissingSubPtr) {
+        throw new Error("mig_one_sub يجب أن يكتشف مؤشر الاشتراك المفقود");
+      }
+      if (inv0.byTenantId["mig_one_addon"].category !== "safe_reconcile" || !inv0.byTenantId["mig_one_addon"].hasMissingAddonPtr) {
+        throw new Error("mig_one_addon يجب أن يكتشف مؤشر الإضافات المفقود");
+      }
+      if (inv0.byTenantId["mig_dup_sub"].category !== "manual_review_blocked") {
+        throw new Error("mig_dup_sub يجب أن يكون manual_review_blocked");
+      }
+      if (inv0.byTenantId["mig_dup_addon"].category !== "manual_review_blocked") {
+        throw new Error("mig_dup_addon يجب أن يكون manual_review_blocked");
+      }
+      if (inv0.byTenantId["mig_pp_with_req"].category !== "safe_reconcile") {
+        throw new Error("mig_pp_with_req يجب أن يكون safe_reconcile");
+      }
+      if (inv0.byTenantId["mig_pp_stale"].category !== "manual_review_blocked" || !inv0.byTenantId["mig_pp_stale"].canResolveStalePendingPayment) {
+        throw new Error("mig_pp_stale يجب أن يكون manual_review_blocked مع canResolveStalePendingPayment");
+      }
+      if (inv0.byTenantId["mig_orphan_missing"].subLockStatus !== "orphaned_missing_doc") {
+        throw new Error("mig_orphan_missing يجب أن يُصنف orphaned_missing_doc");
+      }
+      if (inv0.byTenantId["mig_orphan_terminal"].addonLockStatus !== "orphaned_terminal") {
+        throw new Error("mig_orphan_terminal يجب أن يُصنف orphaned_terminal");
+      }
+      if (inv0.byTenantId["mig_orphan_mismatch"].subLockStatus !== "orphaned_mismatch") {
+        throw new Error("mig_orphan_mismatch يجب أن يُصنف orphaned_mismatch");
+      }
+      if (inv0.byTenantId["mig_live_ptr"].subLockStatus !== "valid_live") {
+        throw new Error("mig_live_ptr يجب أن يُصنف valid_live");
+      }
+
+      // [سيناريو 1] حساب قديم بلا طلبات معلقة -> تسوية + سجل audit_logs + تحقق بعدي + قابلية إعادة التشغيل (Idempotency)
+      const planZero = buildTenantReconciliationPlan(inv0.byTenantId["mig_zero"]);
+      const resZero = await assertSucceeds(
+        adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "mig_zero", {
+          bindSubRequestId: planZero.targetSubRequestId,
+          bindAddonRequestId: planZero.targetAddonRequestId,
+          expectedDryRun: planZero,
+        })
+      );
+      if (resZero.status !== "succeeded" || !resZero.auditLogId || !resZero.verification?.verified) {
+        throw new Error("فشلت تسوية أو التحقق البعدي لـ mig_zero");
+      }
+      const zeroLogSnap = await assertSucceeds(getDoc(doc(adminDb, "audit_logs", resZero.auditLogId)));
+      if (!zeroLogSnap.exists() || zeroLogSnap.data()?.action !== "reconcile_request_locks" || !zeroLogSnap.data()?.beforeState || !zeroLogSnap.data()?.afterState) {
+        throw new Error("سجل audit_logs لـ mig_zero غير مكتمل");
+      }
+      // [سيناريو 14] Idempotency: إعادة التسوية على mig_zero تُعيد skipped دون أي سجل audit_logs إضافي
+      const logsBeforeIdemp = await countAuditLogsForTenant("mig_zero");
+      const resZeroAgain = await assertSucceeds(
+        adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "mig_zero")
+      );
+      const logsAfterIdemp = await countAuditLogsForTenant("mig_zero");
+      if (resZeroAgain.status !== "skipped" || resZeroAgain.auditLogId !== null || logsAfterIdemp !== logsBeforeIdemp) {
+        throw new Error("فشلت خاصية Idempotency عند إعادة تسوية حساب مسوّى بالفعل");
+      }
+
+      // [سيناريو 2] حساب قديم بطلب اشتراك واحد -> ربط المؤشر ومنع طلب اشتراك ثانٍ
+      const planOneSub = buildTenantReconciliationPlan(inv0.byTenantId["mig_one_sub"]);
+      const resOneSub = await assertSucceeds(
+        adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "mig_one_sub", {
+          bindSubRequestId: planOneSub.targetSubRequestId,
+          expectedDryRun: planOneSub,
+        })
+      );
+      if (resOneSub.status !== "succeeded" || resOneSub.verification?.pendingSubRequestId !== "mig_req_one_sub" || !resOneSub.verification?.verified) {
+        throw new Error("فشل ربط طلب الاشتراك الوحيد لـ mig_one_sub");
+      }
+      const oneSubUserDb = asDb(
+        testEnv.authenticatedContext("mig_one_sub", { email: "mig_one_sub@w.jo", email_verified: true })
+      );
+      await assertFails(
+        runTransaction(oneSubUserDb, async (tx) => {
+          tx.set(doc(oneSubUserDb, "activation_requests", "mig_req_one_sub_dup"), {
+            ...mkLegacyReq("mig_req_one_sub_dup", "mig_one_sub", "mig_one_sub@w.jo"),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(doc(oneSubUserDb, "tenants", "mig_one_sub"), {
+            pendingSubRequestId: "mig_req_one_sub_dup",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      // [سيناريو 3] حساب قديم بطلب إضافة واحد -> ربط مؤشر الإضافات فقط ومنع طلب إضافة ثانٍ
+      const planOneAddon = buildTenantReconciliationPlan(inv0.byTenantId["mig_one_addon"]);
+      const resOneAddon = await assertSucceeds(
+        adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "mig_one_addon", {
+          bindAddonRequestId: planOneAddon.targetAddonRequestId,
+          expectedDryRun: planOneAddon,
+        })
+      );
+      if (
+        resOneAddon.status !== "succeeded" ||
+        resOneAddon.verification?.pendingAddonRequestId !== "mig_req_one_addon" ||
+        resOneAddon.verification?.pendingSubRequestId !== "" ||
+        !resOneAddon.verification?.verified
+      ) {
+        throw new Error("فشل ربط طلب الإضافة الوحيد لـ mig_one_addon");
+      }
+
+      // [سيناريو 4 و12] حسابات الطلبات المكررة (manual_review_blocked) -> رفض مطلق من الفردي والدفعات بلا أي كتابة أو audit_log
+      for (const dupId of ["mig_dup_sub", "mig_dup_addon"]) {
+        let dupErr: unknown = null;
+        try {
+          await adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, dupId);
+        } catch (e) {
+          dupErr = e;
+        }
+        if (!(dupErr instanceof MigrationOperationError) || dupErr.code !== "DUPLICATE_PENDING_REQUESTS" || dupErr.retryable) {
+          throw new Error(`يجب رفض ${dupId} برمز DUPLICATE_PENDING_REQUESTS غير قابل للإعادة`);
+        }
+        if ((await countAuditLogsForTenant(dupId)) !== 0) {
+          throw new Error(`يجب عدم إنشاء أي audit_log لحساب محجوب ${dupId}`);
+        }
+      }
+      const blockedBatchCheck = buildBatchReconciliationDryRun([
+        inv0.byTenantId["mig_dup_sub"],
+        inv0.byTenantId["mig_b_0"],
+      ]);
+      if (blockedBatchCheck.valid || blockedBatchCheck.blockedPlans.length !== 1) {
+        throw new Error("يجب منع manual_review_blocked من دخول الدفعة");
+      }
+
+      // [سيناريو 5] pending_payment: (أ) بطلب حي -> تسوية آمنة؛ (ب) عالق بلا طلب -> رفض A4 ثم معالجة A2 (fallback إلى expired) ثم A4
+      const planPPWithReq = buildTenantReconciliationPlan(inv0.byTenantId["mig_pp_with_req"]);
+      const resPPWithReq = await assertSucceeds(
+        adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "mig_pp_with_req", {
+          bindSubRequestId: planPPWithReq.targetSubRequestId,
+          expectedDryRun: planPPWithReq,
+        })
+      );
+      if (resPPWithReq.status !== "succeeded" || !resPPWithReq.verification?.verified) {
+        throw new Error("فشلت تسوية mig_pp_with_req");
+      }
+
+      let staleA4Err: unknown = null;
+      try {
+        await adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "mig_pp_stale", {
+          bindSubRequestId: "",
+        });
+      } catch (e) {
+        staleA4Err = e;
+      }
+      if (!(staleA4Err instanceof MigrationOperationError) || staleA4Err.code !== "PENDING_PAYMENT_REQUIRES_RESOLUTION") {
+        throw new Error("يجب رفض تسوية mig_pp_stale مباشرة قبل معالجة pending_payment");
+      }
+      const resResolvePP = await assertSucceeds(
+        adminResolveStalePendingPaymentWithDb(adminDb, adminActor, "mig_pp_stale", {
+          note: "معالجة pending_payment عالقة في الاختبار",
+        })
+      );
+      if (
+        resResolvePP.status !== "succeeded" ||
+        !resResolvePP.auditLogId ||
+        resResolvePP.verification?.subscriptionStatus !== "expired" ||
+        resResolvePP.verification?.pendingSubRequestId !== ""
+      ) {
+        throw new Error("فشلت معالجة mig_pp_stale بتوقيت الخادم إلى expired");
+      }
+      const resReconcileAfterPP = await assertSucceeds(
+        adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "mig_pp_stale")
+      );
+      if (resReconcileAfterPP.status !== "succeeded" || !resReconcileAfterPP.verification?.verified) {
+        throw new Error("فشلت تسوية mig_pp_stale بعد معالجة pending_payment");
+      }
+
+      // [سيناريو 6] المؤشرات اليتيمة: مفقود + منتهٍ + غير متطابق
+      const resClearMissing = await assertSucceeds(
+        adminClearOrphanedRequestLockWithDb(adminDb, adminActor, "mig_orphan_missing", "subscription")
+      );
+      if (resClearMissing.status !== "succeeded" || !resClearMissing.auditLogId || !resClearMissing.verification?.verified) {
+        throw new Error("فشل تحرير المؤشر اليتيم mig_orphan_missing");
+      }
+      const resClearMismatch = await assertSucceeds(
+        adminClearOrphanedRequestLockWithDb(adminDb, adminActor, "mig_orphan_mismatch", "subscription")
+      );
+      if (resClearMismatch.status !== "succeeded" || !resClearMismatch.verification?.verified) {
+        throw new Error("فشل تحرير المؤشر غير المتطابق mig_orphan_mismatch");
+      }
+      const planOrphanTerm = buildTenantReconciliationPlan(inv0.byTenantId["mig_orphan_terminal"]);
+      const resOrphanTerm = await assertSucceeds(
+        adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "mig_orphan_terminal", {
+          bindAddonRequestId: planOrphanTerm.targetAddonRequestId,
+          expectedDryRun: planOrphanTerm,
+        })
+      );
+      if (resOrphanTerm.status !== "succeeded" || resOrphanTerm.verification?.pendingAddonRequestId !== "" || !resOrphanTerm.verification?.verified) {
+        throw new Error("فشل تنظيف المؤشر المنتهي أثناء التسوية لـ mig_orphan_terminal");
+      }
+
+      // [سيناريو 7 و15] حماية المؤشر الحي ضد التحرير والاستبدال (في الخدمة وفي قواعد Firestore المباشرة)
+      let liveClearErr: unknown = null;
+      try {
+        await adminClearOrphanedRequestLockWithDb(adminDb, adminActor, "mig_live_ptr", "subscription");
+      } catch (e) {
+        liveClearErr = e;
+      }
+      if (!(liveClearErr instanceof MigrationOperationError) || liveClearErr.code !== "LIVE_POINTER_PROTECTED" || liveClearErr.retryable) {
+        throw new Error("يجب رفض تحرير المؤشر الحي برمز LIVE_POINTER_PROTECTED غير قابل للإعادة");
+      }
+      let liveOverwriteErr: unknown = null;
+      try {
+        await adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "mig_live_ptr", {
+          bindSubRequestId: "",
+        });
+      } catch (e) {
+        liveOverwriteErr = e;
+      }
+      if (!(liveOverwriteErr instanceof MigrationOperationError) || liveOverwriteErr.code !== "LIVE_POINTER_PROTECTED") {
+        throw new Error("يجب منع مسح/استبدال المؤشر الحي أثناء التسوية");
+      }
+      await assertFails(
+        updateDoc(doc(adminDb, "tenants", "mig_live_ptr"), {
+          requestLocksReconciled: true,
+          pendingSubRequestId: "",
+          adminNote: "محاولة مسح مؤشر حي مباشرة عبر SDK",
+          updatedAt: serverTimestamp(),
+        })
+      );
+      // التسوية الآمنة التي تُبقي المؤشر الحي كما هو تنجح!
+      const planLiveSafe = buildTenantReconciliationPlan(inv0.byTenantId["mig_live_ptr"]);
+      const resLiveSafe = await assertSucceeds(
+        adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "mig_live_ptr", {
+          bindSubRequestId: planLiveSafe.targetSubRequestId,
+          expectedDryRun: planLiveSafe,
+        })
+      );
+      if (resLiveSafe.status !== "succeeded" || resLiveSafe.verification?.pendingSubRequestId !== "mig_req_live_only") {
+        throw new Error("فشلت التسوية الآمنة مع الحفاظ على المؤشر الحي");
+      }
+
+      // [سيناريو 8 و13] فشل منتصف التنفيذ -> تراجع ذري كامل (صفر تعديل جزئي وصفر سجل audit_logs يتيم) ثم نجاح الإعادة النظيفة
+      let midFailErr: unknown = null;
+      try {
+        await adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "mig_mid_fail", {
+          beforeCommitHook: () => {
+            throw new Error("Simulated mid-transaction abort");
+          },
+        });
+      } catch (e) {
+        midFailErr = e;
+      }
+      if (!(midFailErr instanceof MigrationOperationError) || midFailErr.code !== "TRANSACTION_FAILED" || !midFailErr.retryable) {
+        throw new Error("يجب رمي TRANSACTION_FAILED قابل للإعادة عند فشل منتصف المعاملة");
+      }
+      const midSnapAfterFail = await assertSucceeds(getDoc(doc(adminDb, "tenants", "mig_mid_fail")));
+      const midLogsAfterFail = await countAuditLogsForTenant("mig_mid_fail");
+      if (midSnapAfterFail.data()?.requestLocksReconciled === true || midLogsAfterFail !== 0) {
+        throw new Error("فشل المعاملة يجب ألا يترك أي تعديل جزئي أو سجل audit_logs منفصل!");
+      }
+      const resMidRecovered = await assertSucceeds(
+        adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "mig_mid_fail")
+      );
+      if (resMidRecovered.status !== "succeeded" || !resMidRecovered.verification?.verified || (await countAuditLogsForTenant("mig_mid_fail")) !== 1) {
+        throw new Error("فشلت إعادة التسوية النظيفة بعد الفشل الذري");
+      }
+
+      // [سيناريو 9] دفعة 10 حسابات كاملة + رفض 11 حساباً
+      const batch10Plans = Array.from({ length: 10 }, (_, i) =>
+        buildTenantReconciliationPlan(inv0.byTenantId[`mig_b_${i}`])
+      );
+      let overCapErr: unknown = null;
+      try {
+        await runSafeMigrationBatch({
+          plans: [...batch10Plans, buildTenantReconciliationPlan(inv0.byTenantId["mig_stop_0"])],
+          executeOne: async () => {
+            throw new Error("should not execute");
+          },
+        });
+      } catch (e) {
+        overCapErr = e;
+      }
+      if (!(overCapErr instanceof MigrationOperationError) || overCapErr.code !== "BATCH_LIMIT_EXCEEDED" || MAX_MIGRATION_BATCH_SIZE !== 10) {
+        throw new Error("يجب رفض أي دفعة تتجاوز 10 حسابات");
+      }
+      const batch10Res = await assertSucceeds(
+        runSafeMigrationBatch({
+          plans: batch10Plans,
+          executeOne: (plan) =>
+            adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, plan.tenantId, {
+              bindSubRequestId: plan.targetSubRequestId,
+              bindAddonRequestId: plan.targetAddonRequestId,
+              expectedDryRun: plan,
+            }),
+        })
+      );
+      if (batch10Res.succeededCount !== 10 || batch10Res.failedCount !== 0 || batch10Res.skippedCount !== 0) {
+        throw new Error(`فشلت دفعة الـ10 حسابات: ${JSON.stringify(batch10Res)}`);
+      }
+      for (let i = 0; i < 10; i++) {
+        const v = await verifyTenantReconciliationWithDb(adminDb, `mig_b_${i}`, {
+          auditLogId: batch10Res.results[i].auditLogId,
+          requireReconciled: true,
+        });
+        if (!v.verified || !v.auditLogExists) {
+          throw new Error(`فشل التحقق البعدي لـ mig_b_${i}`);
+        }
+      }
+
+      // [سيناريو 10] إيقاف الدفعة في المنتصف: يكمل المعاملة الجارية ويوقف المتبقي دون بدء جديد
+      let stopFlag = false;
+      const stopPlans = Array.from({ length: 6 }, (_, i) =>
+        buildTenantReconciliationPlan(inv0.byTenantId[`mig_stop_${i}`])
+      );
+      const stopRes = await assertSucceeds(
+        runSafeMigrationBatch({
+          plans: stopPlans,
+          shouldStop: () => stopFlag,
+          executeOne: async (plan) => {
+            const out = await adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, plan.tenantId, {
+              expectedDryRun: plan,
+            });
+            if (plan.tenantId === "mig_stop_1") {
+              stopFlag = true;
+            }
+            return out;
+          },
+        })
+      );
+      if (!stopRes.stoppedByAdmin || stopRes.succeededCount !== 2 || stopRes.stoppedCount !== 4) {
+        throw new Error(`نتيجة إيقاف الدفعة غير متوقعة: ${JSON.stringify(stopRes)}`);
+      }
+      for (let i = 2; i < 6; i++) {
+        const untouched = await getDoc(doc(adminDb, "tenants", `mig_stop_${i}`));
+        if (untouched.data()?.requestLocksReconciled === true || (await countAuditLogsForTenant(`mig_stop_${i}`)) !== 0) {
+          throw new Error(`الحساب المتوقف mig_stop_${i} يجب ألا يبدأ أو يُعدَّل`);
+        }
+      }
+
+      // [سيناريو 11] إعادة محاولة الفاشل فقط: لا يُعيد succeeded ولا skipped ولا يكرر الأخطاء المحمية (LIVE_POINTER_PROTECTED)
+      let injectTransientOnce = true;
+      const rfInitialPlans = [
+        buildTenantReconciliationPlan(inv0.byTenantId["mig_rf_ok"]),
+        // نمرّر plan لـ mig_rf_skip عبر التلاعب الصريح بـ canExecute لاختبار تخطي Idempotency داخل الخدمة
+        {
+          ...buildTenantReconciliationPlan(inv0.byTenantId["mig_rf_skip"]),
+          actionType: "reconcile" as const,
+          expectedRuleBranch: "A4" as const,
+          canExecute: true,
+          isNoOp: false,
+        },
+        buildTenantReconciliationPlan(inv0.byTenantId["mig_rf_transient"]),
+        {
+          ...buildTenantReconciliationPlan(inv0.byTenantId["mig_rf_live_err"]),
+          targetSubRequestId: "", // محاولة غير صالحة ستفشل بـ LIVE_POINTER_PROTECTED غير القابل للإعادة
+        },
+      ];
+
+      const rfBatch1 = await assertSucceeds(
+        runSafeMigrationBatch({
+          plans: rfInitialPlans,
+          executeOne: (plan) =>
+            adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, plan.tenantId, {
+              bindSubRequestId: plan.targetSubRequestId,
+              beforeCommitHook:
+                plan.tenantId === "mig_rf_transient" && injectTransientOnce
+                  ? () => {
+                      injectTransientOnce = false;
+                      throw new Error("Transient failure during batch 1");
+                    }
+                  : undefined,
+            }),
+        })
+      );
+      if (rfBatch1.succeededCount !== 1 || rfBatch1.skippedCount !== 1 || rfBatch1.failedCount !== 2) {
+        throw new Error(`نتيجة الدفعة الأولى لاختبار إعادة الفاشل غير متوقعة: ${JSON.stringify(rfBatch1)}`);
+      }
+
+      const freshRfInv = await loadFreshInventoryForUids([
+        "mig_rf_ok",
+        "mig_rf_skip",
+        "mig_rf_transient",
+        "mig_rf_live_err",
+      ]);
+      const retryPick = selectRetryableFailedPlans(rfBatch1.results, freshRfInv);
+      if (
+        retryPick.retryPlans.length !== 1 ||
+        retryPick.retryPlans[0].tenantId !== "mig_rf_transient" ||
+        retryPick.blockedFromRetry.length !== 1 ||
+        retryPick.blockedFromRetry[0].tenantId !== "mig_rf_live_err" ||
+        retryPick.preservedResults.length !== 2
+      ) {
+        throw new Error(`selectRetryableFailedPlans أرجعت اختياراً غير مطابق: ${JSON.stringify(retryPick)}`);
+      }
+
+      const rfBatch2 = await assertSucceeds(
+        runSafeMigrationBatch({
+          plans: retryPick.retryPlans,
+          executeOne: (plan) =>
+            adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, plan.tenantId, {
+              expectedDryRun: plan,
+            }),
+        })
+      );
+      if (rfBatch2.succeededCount !== 1 || rfBatch2.results[0].tenantId !== "mig_rf_transient" || !rfBatch2.results[0].verification?.verified) {
+        throw new Error("فشلت إعادة محاولة الحساب الفاشل mig_rf_transient");
+      }
+      // التأكد أن mig_rf_ok لم يُعَد تنفيذه (سجل تدقيق واحد فقط) وأن mig_rf_skip له 0 سجلات تدقيق
+      if ((await countAuditLogsForTenant("mig_rf_ok")) !== 1 || (await countAuditLogsForTenant("mig_rf_skip")) !== 0) {
+        throw new Error("تمت إعادة تنفيذ حساب succeeded أو skipped بشكل غير مسموح به!");
+      }
     });
 
     console.log(`\nاكتملت جميع اختبارات محاكي Firestore بنجاح (${passed}/${passed}).`);

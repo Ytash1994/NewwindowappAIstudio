@@ -415,7 +415,32 @@ export async function buildPdf(
   const hf = Math.max(7.2, Math.min(10.5, uw / 4.6));
   const nf = Math.max(7.6, Math.min(11.8, uw / 3.6));
 
-  const TY = 98;
+  const noteMaxW = W - 2 * M;
+  const noteFontSize = 9;
+  const noteLines: string[] = [];
+  if (info.notes.length) {
+    let cur = "";
+    for (const item of info.notes) {
+      const candidate = cur ? `${cur}   |   ${item}` : item;
+      if (!cur || measureTextWidth(candidate, fReg, noteFontSize) <= noteMaxW) {
+        cur = candidate;
+      } else {
+        noteLines.push(truncateText(cur, noteMaxW, fReg, noteFontSize));
+        cur = item;
+        if (noteLines.length === 1) {
+          // Join remaining items onto line 2 (truncated only if still exceeding full A4 landscape width)
+          const idx = info.notes.indexOf(item);
+          cur = info.notes.slice(idx).join("   |   ");
+          break;
+        }
+      }
+    }
+    if (cur) {
+      noteLines.push(truncateText(cur, noteMaxW, fReg, noteFontSize));
+    }
+  }
+
+  const TY = noteLines.length > 1 ? 108 : 98;
   const H1 = 23;
   const H2 = 26;
   const RH = 22;
@@ -474,10 +499,12 @@ export async function buildPdf(
     // App brand top-left inside header
     drawTextVisual(page, "شُبَّاكِي", M + 14, 36, "left", fBold, 16, hexToRgb("#93c5fd"), H);
 
-    // Notes line above table
-    if (info.notes.length) {
-      const notesLine = truncateText(info.notes.join("   |   "), W - 2 * M, fReg, 9.5);
-      drawTextVisual(page, notesLine, W - M, TY - 11, "right", fReg, 9.5, MUTED, H);
+    // Notes line(s) above table (up to 2 wrapped lines so specs & quote are never cut off)
+    if (noteLines.length === 1) {
+      drawTextVisual(page, noteLines[0], W - M, TY - 11, "right", fReg, noteFontSize, MUTED, H);
+    } else if (noteLines.length >= 2) {
+      drawTextVisual(page, noteLines[0], W - M, TY - 22, "right", fReg, noteFontSize, MUTED, H);
+      drawTextVisual(page, noteLines[1], W - M, TY - 10, "right", fReg, noteFontSize, MUTED, H);
     }
 
     // Footer divider and registered workshop owner signature
@@ -487,7 +514,7 @@ export async function buildPdf(
       thickness: 1,
       color: hexToRgb("#d1d5db"),
     });
-    const footerName = (info.ownerName || "").trim();
+    const footerName = (info.ownerName || "شُبَّاكِي").trim();
     const footerPhone = (info.ownerPhone || "").trim();
     const maxFooterSideW = W / 2 - M - 55;
     if (footerName) {

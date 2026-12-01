@@ -9,7 +9,12 @@ service cloud.firestore {
 
     // ==================== PRIMITIVES ====================
     function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+      let s = id;
+      return s is string && s.matches('^[a-zA-Z0-9_\\-]{1,128}$');
+    }
+
+    function isValidPathId(id) {
+      return id.matches('^[a-zA-Z0-9_\\-]{1,128}$');
     }
 
     function incoming() {
@@ -48,12 +53,14 @@ service cloud.firestore {
     }
 
     function isValidString(val, minLen, maxLen) {
-      return val is string && val.size() >= minLen && val.size() <= maxLen;
+      let v = val;
+      return v is string && v.size() >= minLen && v.size() <= maxLen;
     }
 
     function tenantProjectCount(tenantData) {
-      return ('projectCount' in tenantData && tenantData.projectCount is int)
-        ? tenantData.projectCount
+      let t = tenantData;
+      return ('projectCount' in t && t.projectCount is int)
+        ? t.projectCount
         : 0;
     }
 
@@ -66,37 +73,242 @@ service cloud.firestore {
     }
 
     function hasServerTimedSubscription(tenantData) {
-      return 'activatedAt' in tenantData &&
-        tenantData.activatedAt is timestamp &&
-        'subscriptionDays' in tenantData &&
-        isValidSubscriptionDays(tenantData.subscriptionDays);
+      let t = tenantData;
+      return 'activatedAt' in t &&
+        t.activatedAt is timestamp &&
+        'subscriptionDays' in t &&
+        isValidSubscriptionDays(t.subscriptionDays);
     }
 
     function hasServerTimedTrialExtension(tenantData) {
-      return 'trialExtendedAt' in tenantData &&
-        tenantData.trialExtendedAt is timestamp &&
-        'trialExtensionDays' in tenantData &&
-        isValidTrialExtensionDays(tenantData.trialExtensionDays);
+      let t = tenantData;
+      return 'trialExtendedAt' in t &&
+        t.trialExtendedAt is timestamp &&
+        'trialExtensionDays' in t &&
+        isValidTrialExtensionDays(t.trialExtensionDays);
     }
 
     function activatedAtUnchanged(inc, ex) {
-      return (!('activatedAt' in inc) && !('activatedAt' in ex)) ||
-        ('activatedAt' in inc && 'activatedAt' in ex && inc.activatedAt == ex.activatedAt);
+      return inc.get('activatedAt', null) == ex.get('activatedAt', null);
     }
 
     function subscriptionDaysUnchanged(inc, ex) {
-      return (!('subscriptionDays' in inc) && !('subscriptionDays' in ex)) ||
-        ('subscriptionDays' in inc && 'subscriptionDays' in ex && inc.subscriptionDays == ex.subscriptionDays);
+      return inc.get('subscriptionDays', null) == ex.get('subscriptionDays', null);
     }
 
     function trialExtendedAtUnchanged(inc, ex) {
-      return (!('trialExtendedAt' in inc) && !('trialExtendedAt' in ex)) ||
-        ('trialExtendedAt' in inc && 'trialExtendedAt' in ex && inc.trialExtendedAt == ex.trialExtendedAt);
+      return inc.get('trialExtendedAt', null) == ex.get('trialExtendedAt', null);
     }
 
     function trialExtensionDaysUnchanged(inc, ex) {
-      return (!('trialExtensionDays' in inc) && !('trialExtensionDays' in ex)) ||
-        ('trialExtensionDays' in inc && 'trialExtensionDays' in ex && inc.trialExtensionDays == ex.trialExtensionDays);
+      return inc.get('trialExtensionDays', null) == ex.get('trialExtensionDays', null);
+    }
+
+    // ==================== ACTIVATION REQUEST LOCK PRIMITIVES ====================
+    function pendingSubId(tenantData) {
+      let v = tenantData.get('pendingSubRequestId', '');
+      return v is string ? v : '';
+    }
+
+    function pendingAddonId(tenantData) {
+      let v = tenantData.get('pendingAddonRequestId', '');
+      return v is string ? v : '';
+    }
+
+    function hasReconciledRequestLocks(tenantData) {
+      return tenantData.get('requestLocksReconciled', false) == true;
+    }
+
+    function requestLocksReconciledUnchanged(inc, ex) {
+      let a = inc;
+      let b = ex;
+      return (!('requestLocksReconciled' in a) && !('requestLocksReconciled' in b)) ||
+        ('requestLocksReconciled' in a && 'requestLocksReconciled' in b &&
+          a.requestLocksReconciled == b.requestLocksReconciled);
+    }
+
+    function isSubscriptionRequest(reqData) {
+      return reqData.get('requestType', 'subscription') == 'subscription';
+    }
+
+    function isAddonRequest(reqData) {
+      return reqData.get('requestType', '') == 'extra_types_addon';
+    }
+
+    // Fail-closed subscription lock check:
+    // 1) Tenant MUST have requestLocksReconciled == true (set ONLY on brand-new creation or explicit admin reconciliation).
+    // 2) If no pointer exists, STILL deny if tenant is in 'pending_payment'.
+    // 3) If a pointer exists, ONLY allow acquiring a new lock if the referenced request exists AND is already approved/rejected.
+    function canAcquireSubLock(tenantData) {
+      let ptr = pendingSubId(tenantData);
+      return hasReconciledRequestLocks(tenantData) && (
+        ptr == ''
+          ? tenantData.subscriptionStatus != 'pending_payment'
+          : (
+              exists(/databases/$(database)/documents/activation_requests/$(ptr)) &&
+              get(/databases/$(database)/documents/activation_requests/$(ptr)).data.status in ['approved', 'rejected']
+            )
+      );
+    }
+
+    // Fail-closed extra-types add-on lock check (independent of subscription lock):
+    // 1) Tenant MUST have requestLocksReconciled == true so unlinked legacy pending add-on requests can NEVER be bypassed via direct SDK.
+    // 2) If a pointer exists, ONLY allow acquiring a new lock if the referenced request exists AND is already approved/rejected.
+    function canAcquireAddonLock(tenantData) {
+      let t = tenantData;
+      let ptr = pendingAddonId(t);
+      return hasReconciledRequestLocks(t) && (
+        ptr == '' ||
+        (
+          exists(/databases/$(database)/documents/activation_requests/$(ptr)) &&
+          get(/databases/$(database)/documents/activation_requests/$(ptr)).data.status in ['approved', 'rejected']
+        )
+      );
+    }
+
+    function subReqClearedOrStaleData(reqId, tenantId) {
+      let d = getAfter(/databases/$(database)/documents/activation_requests/$(reqId)).data;
+      return d.status in ['approved', 'rejected'] ||
+        d.tenantId != tenantId ||
+        !isSubscriptionRequest(d);
+    }
+
+    // Owner Admin may clear pendingSubRequestId ONLY when:
+    // (1) Atomically approving/rejecting that exact pending request in the same transaction, OR
+    // (2) Recovering an orphaned/stale pointer: referenced doc is missing (!exists), already approved/rejected,
+    //     or belongs to a different tenant/type. NEVER allowed to clear a pointer to a live 'pending' subscription request of this tenant!
+    function adminCanClearSubLock(inc, ex, tenantId) {
+      let exId = pendingSubId(ex);
+      let incId = pendingSubId(inc);
+      return incId == exId ||
+        (
+          exId != '' &&
+          incId == '' &&
+          (
+            !exists(/databases/$(database)/documents/activation_requests/$(exId)) ||
+            subReqClearedOrStaleData(exId, tenantId)
+          )
+        );
+    }
+
+    function addonReqClearedOrStaleData(reqId, tenantId) {
+      let d = getAfter(/databases/$(database)/documents/activation_requests/$(reqId)).data;
+      return d.status in ['approved', 'rejected'] ||
+        d.tenantId != tenantId ||
+        !isAddonRequest(d);
+    }
+
+    // Owner Admin may clear pendingAddonRequestId ONLY when:
+    // (1) Atomically approving/rejecting that exact pending request in the same transaction, OR
+    // (2) Recovering an orphaned/stale pointer: referenced doc is missing (!exists), already approved/rejected,
+    //     or belongs to a different tenant/type. NEVER allowed to clear a pointer to a live 'pending' add-on request of this tenant!
+    function adminCanClearAddonLock(inc, ex, tenantId) {
+      let exId = pendingAddonId(ex);
+      let incId = pendingAddonId(inc);
+      return incId == exId ||
+        (
+          exId != '' &&
+          incId == '' &&
+          (
+            !exists(/databases/$(database)/documents/activation_requests/$(exId)) ||
+            addonReqClearedOrStaleData(exId, tenantId)
+          )
+        );
+    }
+
+    function isPendingReqDoc(reqId, tenantId, reqType) {
+      let d = get(/databases/$(database)/documents/activation_requests/$(reqId)).data;
+      return d.ownerUid == tenantId &&
+        d.tenantId == tenantId &&
+        d.status == 'pending' &&
+        d.get('requestType', 'subscription') == reqType;
+    }
+
+    function isClearedOrStaleReqDoc(p, tenantId, reqType) {
+      let d = getAfter(p).data;
+      return d.status != 'pending' ||
+        d.tenantId != tenantId ||
+        d.get('requestType', 'subscription') != reqType;
+    }
+
+    function isClearedOrStaleReq(reqId, tenantId, reqType) {
+      let p = /databases/$(database)/documents/activation_requests/$(reqId);
+      return !exists(p) || isClearedOrStaleReqDoc(p, tenantId, reqType);
+    }
+
+    // Single-pass unified admin lock guard (clear in A1/A2/A4; bind verified pending doc ONLY in A4 when canBind == true)
+    function adminLockOp(exId, incId, tenantId, canBind, reqType) {
+      return incId == exId ||
+        (
+          (incId == '' || (canBind && isPendingReqDoc(incId, tenantId, reqType))) &&
+          (exId == '' || isClearedOrStaleReq(exId, tenantId, reqType))
+        );
+    }
+
+    function isExistingPendingSubDoc(reqId, tenantId) {
+      return isPendingReqDoc(reqId, tenantId, 'subscription');
+    }
+
+    function isExistingPendingAddonDoc(reqId, tenantId) {
+      return isPendingReqDoc(reqId, tenantId, 'extra_types_addon');
+    }
+
+    function isNewPendingSubAfter(reqId, tenantId) {
+      let d = getAfter(/databases/$(database)/documents/activation_requests/$(reqId)).data;
+      return d.ownerUid == request.auth.uid &&
+        d.tenantId == tenantId &&
+        d.status == 'pending' &&
+        isSubscriptionRequest(d);
+    }
+
+    function isNewPendingAddonAfter(reqId, tenantId) {
+      let d = getAfter(/databases/$(database)/documents/activation_requests/$(reqId)).data;
+      return d.ownerUid == request.auth.uid &&
+        d.tenantId == tenantId &&
+        d.status == 'pending' &&
+        isAddonRequest(d);
+    }
+
+    // Helper for Branch A4 (Admin legacy reconciliation): never clears/overwrites a live pending pointer;
+    // allows binding an empty/orphaned/stale pointer to an existing verified pending request of this tenant or ''.
+    function adminReconcileSubLockValid(inc, ex, tenantId) {
+      let exId = pendingSubId(ex);
+      let incId = pendingSubId(inc);
+      return incId == exId ||
+        (
+          (
+            exId == '' ||
+            !exists(/databases/$(database)/documents/activation_requests/$(exId)) ||
+            get(/databases/$(database)/documents/activation_requests/$(exId)).data.status in ['approved', 'rejected']
+          ) &&
+          (
+            incId == '' ||
+            (
+              exists(/databases/$(database)/documents/activation_requests/$(incId)) &&
+              isExistingPendingSubDoc(incId, tenantId)
+            )
+          )
+        );
+    }
+
+    function adminReconcileAddonLockValid(inc, ex, tenantId) {
+      let exId = pendingAddonId(ex);
+      let incId = pendingAddonId(inc);
+      return incId == exId ||
+        (
+          (
+            exId == '' ||
+            !exists(/databases/$(database)/documents/activation_requests/$(exId)) ||
+            get(/databases/$(database)/documents/activation_requests/$(exId)).data.status in ['approved', 'rejected']
+          ) &&
+          (
+            incId == '' ||
+            (
+              exists(/databases/$(database)/documents/activation_requests/$(incId)) &&
+              isExistingPendingAddonDoc(incId, tenantId)
+            )
+          )
+        );
     }
 
     // Paid subscription validity using authoritative server request.time.
@@ -104,12 +316,18 @@ service cloud.firestore {
     // Legacy accounts without activatedAt/subscriptionDays remain compatible via activeUntil
     // (including activeUntil == null for legacy permanent paid accounts in active/suspended/pending_payment).
     function hasValidPaidSubscription(tenantData) {
+      let hasAct = 'activatedAt' in tenantData;
+      let hasDays = 'subscriptionDays' in tenantData;
       return tenantData.planId != 'trial' && (
-        hasServerTimedSubscription(tenantData)
-          ? request.time <= tenantData.activatedAt + duration.value(tenantData.subscriptionDays, 'd')
+        (hasAct && hasDays)
+          ? (
+              tenantData.activatedAt is timestamp &&
+              isValidSubscriptionDays(tenantData.subscriptionDays) &&
+              request.time <= tenantData.activatedAt + duration.value(tenantData.subscriptionDays, 'd')
+            )
           : (
-              !('activatedAt' in tenantData) &&
-              !('subscriptionDays' in tenantData) &&
+              !hasAct &&
+              !hasDays &&
               (
                 (tenantData.subscriptionStatus in ['active', 'suspended', 'pending_payment'] && tenantData.activeUntil == null) ||
                 (tenantData.activeUntil != null && request.time <= tenantData.activeUntil)
@@ -133,7 +351,10 @@ service cloud.firestore {
             request.time <= tenantData.createdAt + duration.value(tenantData.trialDays, 'd')
           ) ||
           (
-            hasServerTimedTrialExtension(tenantData) &&
+            'trialExtendedAt' in tenantData &&
+            tenantData.trialExtendedAt is timestamp &&
+            'trialExtensionDays' in tenantData &&
+            isValidTrialExtensionDays(tenantData.trialExtensionDays) &&
             request.time <= tenantData.trialExtendedAt + duration.value(tenantData.trialExtensionDays, 'd')
           )
         );
@@ -142,70 +363,81 @@ service cloud.firestore {
     // Active access evaluation using authoritative server request.time.
     // pending_payment STILL strictly enforces trial/paid expiry so an expired trial stays locked!
     function hasActiveTenantAccess(tenantData) {
-      return (tenantData.role == 'admin' && isOwnerAdmin()) ||
-        (
-          tenantData.subscriptionStatus == 'active' &&
-          hasValidPaidSubscription(tenantData)
-        ) ||
-        (
-          tenantData.subscriptionStatus in ['trialing', 'pending_payment'] &&
-          (
-            hasValidPaidSubscription(tenantData) ||
-            hasValidTrialAccess(tenantData)
-          )
-        );
+      let t = tenantData;
+      return (t.role == 'admin' && isOwnerAdmin()) ||
+        (t.subscriptionStatus in ['active', 'trialing', 'pending_payment'] && hasValidPaidSubscription(t)) ||
+        (t.subscriptionStatus in ['trialing', 'pending_payment'] && hasValidTrialAccess(t));
+    }
+
+    function hasNonAdminTenantAccess(t) {
+      return (t.subscriptionStatus in ['active', 'trialing', 'pending_payment'] && hasValidPaidSubscription(t)) ||
+        (t.subscriptionStatus in ['trialing', 'pending_payment'] && hasValidTrialAccess(t));
+    }
+
+    function planMaxProjectsAllows(cnt, planData) {
+      let m = planData.maxProjects;
+      return m == -1 || cnt < m;
     }
 
     // Server-side plan limit enforcement for maxProjects
     function planAllowsNewProject(tenantData) {
-      return (tenantData.role == 'admin' && isOwnerAdmin()) ||
+      let t = tenantData;
+      let cnt = tenantProjectCount(t);
+      return (t.role == 'admin' && isOwnerAdmin()) ||
+        (t.planId == 'trial' && cnt < 25) ||
         (
-          tenantData.planId == 'trial' &&
-          tenantProjectCount(tenantData) < 25
-        ) ||
-        (
-          exists(/databases/$(database)/documents/plans/$(tenantData.planId)) &&
-          (
-            get(/databases/$(database)/documents/plans/$(tenantData.planId)).data.maxProjects == -1 ||
-            tenantProjectCount(tenantData) < get(/databases/$(database)/documents/plans/$(tenantData.planId)).data.maxProjects
-          )
+          exists(/databases/$(database)/documents/plans/$(t.planId)) &&
+          planMaxProjectsAllows(cnt, get(/databases/$(database)/documents/plans/$(t.planId)).data)
         );
     }
 
     function tenantExtraTypesQuota(tenantData) {
-      return ('extraCustomTypesQuota' in tenantData &&
-        tenantData.extraCustomTypesQuota is int &&
-        tenantData.extraCustomTypesQuota > 0)
-        ? tenantData.extraCustomTypesQuota
-        : 0;
+      let q = tenantData.get('extraCustomTypesQuota', 0);
+      return (q is int && q > 0) ? q : 0;
     }
 
-    function planBaseMaxCustomTypes(planData) {
-      return ('maxCustomTypes' in planData && planData.maxCustomTypes is int)
-        ? planData.maxCustomTypes
-        : (planData.id == 'starter' ? 0 : (planData.id == 'pro' ? 2 : (planData.id == 'business' ? 5 : (planData.allowCustomTypes == true ? 2 : 0))));
+    function planBaseMaxCustomTypes(p) {
+      let m = p.get('maxCustomTypes', null);
+      return m is int
+        ? m
+        : {'starter': 0, 'pro': 2, 'business': 5}.get(p.id, p.allowCustomTypes == true ? 2 : 0);
     }
 
-    function planMaxCustomFieldsPerType(planData) {
-      return ('maxCustomFieldsPerType' in planData && planData.maxCustomFieldsPerType is int)
-        ? planData.maxCustomFieldsPerType
-        : (planData.id == 'starter' ? 2 : (planData.id == 'pro' ? 5 : (planData.id == 'business' ? -1 : 2)));
+    function planMaxCustomFieldsPerType(p) {
+      let m = p.get('maxCustomFieldsPerType', null);
+      return m is int
+        ? m
+        : {'starter': 2, 'pro': 5, 'business': -1}.get(p.id, 2);
     }
 
-    function planAllowsExtraTypesAddon(planData) {
-      return ('allowExtraTypesAddon' in planData && planData.allowExtraTypesAddon is bool)
-        ? planData.allowExtraTypesAddon
-        : (planData.id == 'business');
+    function planAllowsExtraTypesAddon(p) {
+      return p.get('allowExtraTypesAddon', p.id == 'business') == true;
     }
 
-    function isValidUtypeItemAt(utypes, idx) {
-      return utypes.size() <= idx ||
-        (
-          utypes[idx] is map &&
-          'name' in utypes[idx] &&
-          isValidString(utypes[idx].name, 1, 100) &&
-          utypes[idx].name.trim().size() >= 1
-        );
+    // Strict utype item validator: non-map elements fail `.get` (deny); invalid/blank/>100 name returns '' (rejected by !('' in allowed))
+    function validUtypeName(m) {
+      let nm = m.get('name', '');
+      return (nm is string && nm.size() <= 100 && nm.trim() != '') ? nm : '';
+    }
+
+    // Exact allowed custom map keys in ONE pass: 4 built-in window types + validated utype names (0..9)
+    function allowedCustomKeys(u, n) {
+      return [
+        'شباك 3 مجاري نظامي',
+        'شباك 2.5 نظامي',
+        'واجهات 2.5 بدون صندوق',
+        'شباك 3 مجاري بدون صندوق',
+        validUtypeName(u[0]),
+        n > 1 ? validUtypeName(u[1]) : 'شباك 3 مجاري نظامي',
+        n > 2 ? validUtypeName(u[2]) : 'شباك 3 مجاري نظامي',
+        n > 3 ? validUtypeName(u[3]) : 'شباك 3 مجاري نظامي',
+        n > 4 ? validUtypeName(u[4]) : 'شباك 3 مجاري نظامي',
+        n > 5 ? validUtypeName(u[5]) : 'شباك 3 مجاري نظامي',
+        n > 6 ? validUtypeName(u[6]) : 'شباك 3 مجاري نظامي',
+        n > 7 ? validUtypeName(u[7]) : 'شباك 3 مجاري نظامي',
+        n > 8 ? validUtypeName(u[8]) : 'شباك 3 مجاري نظامي',
+        n > 9 ? validUtypeName(u[9]) : 'شباك 3 مجاري نظامي'
+      ];
     }
 
     // Strict structural check: launch cap is strictly 10 custom types; ALL 10 elements (0..9) validated!
@@ -214,341 +446,679 @@ service cloud.firestore {
         (
           projectData.snapshot.utypes is list &&
           projectData.snapshot.utypes.size() <= 10 &&
-          isValidUtypeItemAt(projectData.snapshot.utypes, 0) &&
-          isValidUtypeItemAt(projectData.snapshot.utypes, 1) &&
-          isValidUtypeItemAt(projectData.snapshot.utypes, 2) &&
-          isValidUtypeItemAt(projectData.snapshot.utypes, 3) &&
-          isValidUtypeItemAt(projectData.snapshot.utypes, 4) &&
-          isValidUtypeItemAt(projectData.snapshot.utypes, 5) &&
-          isValidUtypeItemAt(projectData.snapshot.utypes, 6) &&
-          isValidUtypeItemAt(projectData.snapshot.utypes, 7) &&
-          isValidUtypeItemAt(projectData.snapshot.utypes, 8) &&
-          isValidUtypeItemAt(projectData.snapshot.utypes, 9)
+          (projectData.snapshot.utypes.size() == 0 || !('' in allowedCustomKeys(projectData.snapshot.utypes, projectData.snapshot.utypes.size())))
+        );
+    }
+
+    function planAllowsCustomTypesForPlan(tenantData, utypesLen, planData) {
+      let p = planData;
+      let baseMax = planBaseMaxCustomTypes(p);
+      return baseMax == -1 ||
+        utypesLen <= (
+          baseMax + (planAllowsExtraTypesAddon(p) ? tenantExtraTypesQuota(tenantData) : 0)
         );
     }
 
     // Server-side plan limit enforcement for maxCustomTypes (hard cap <= 10 in free launch stage)
     function planAllowsCustomTypes(tenantData, projectData) {
-      return hasValidUtypesShape(projectData) && (
-        (tenantData.role == 'admin' && isOwnerAdmin()) ||
-        !('utypes' in projectData.snapshot) ||
-        projectData.snapshot.utypes.size() == 0 ||
+      let t = tenantData;
+      let snap = projectData.snapshot;
+      return (t.role == 'admin' && isOwnerAdmin()) ||
+        !('utypes' in snap) ||
+        snap.utypes.size() == 0 ||
         (
-          tenantData.subscriptionStatus == 'active' &&
-          tenantData.planId != 'trial' &&
-          exists(/databases/$(database)/documents/plans/$(tenantData.planId)) &&
-          (
-            planBaseMaxCustomTypes(get(/databases/$(database)/documents/plans/$(tenantData.planId)).data) == -1 ||
-            projectData.snapshot.utypes.size() <= (
-              planBaseMaxCustomTypes(get(/databases/$(database)/documents/plans/$(tenantData.planId)).data) +
-              (
-                planAllowsExtraTypesAddon(get(/databases/$(database)/documents/plans/$(tenantData.planId)).data)
-                  ? tenantExtraTypesQuota(tenantData)
-                  : 0
-              )
-            )
+          t.subscriptionStatus == 'active' &&
+          t.planId != 'trial' &&
+          exists(/databases/$(database)/documents/plans/$(t.planId)) &&
+          planAllowsCustomTypesForPlan(
+            t,
+            snap.utypes.size(),
+            get(/databases/$(database)/documents/plans/$(t.planId)).data
           )
-        )
-      );
+        );
+    }
+
+    function adminExtraQuotaWithinCapForPlan(extraQuota, p) {
+      let baseMax = planBaseMaxCustomTypes(p);
+      return planAllowsExtraTypesAddon(p) &&
+        baseMax >= 0 &&
+        (baseMax + extraQuota) <= 10;
     }
 
     // Ensure any newly granted extraCustomTypesQuota can NEVER push base + extra above 10
-    function adminExtraQuotaWithinCap(tenantData) {
-      return tenantExtraTypesQuota(tenantData) == 0 ||
+    function adminExtraQuotaWithinCap(planId, extraQuota) {
+      return extraQuota == 0 ||
         (
-          tenantData.planId != 'trial' &&
-          exists(/databases/$(database)/documents/plans/$(tenantData.planId)) &&
-          planAllowsExtraTypesAddon(get(/databases/$(database)/documents/plans/$(tenantData.planId)).data) &&
-          planBaseMaxCustomTypes(get(/databases/$(database)/documents/plans/$(tenantData.planId)).data) >= 0 &&
+          planId != 'trial' &&
+          adminExtraQuotaWithinCapForPlan(
+            extraQuota,
+            get(/databases/$(database)/documents/plans/$(planId)).data
+          )
+        );
+    }
+
+    function addonPlanAllowsExtraTypesForPlan(tenantData, extraCount, planData) {
+      let p = planData;
+      let baseMax = planBaseMaxCustomTypes(p);
+      return planAllowsExtraTypesAddon(p) &&
+        baseMax >= 0 &&
+        (baseMax + tenantExtraTypesQuota(tenantData) + extraCount) <= 10;
+    }
+
+    function addonPlanAllowsExtraTypes(tenantData, extraCount) {
+      let t = tenantData;
+      return exists(/databases/$(database)/documents/plans/$(t.planId)) &&
+        addonPlanAllowsExtraTypesForPlan(
+          t,
+          extraCount,
+          get(/databases/$(database)/documents/plans/$(t.planId)).data
+        );
+    }
+
+    // Tiered short-circuit validator for non-empty custom map values (1..14 entries, every value is list with size <= lim)
+    function checkCustomValues(v, m, lim) {
+      return (v[0] is list && v[0].size() <= lim) &&
+        (m <= 1 || (
+          (v[1] is list && v[1].size() <= lim) &&
+          (m <= 2 || (
+            (v[2] is list && v[2].size() <= lim) &&
+            (m <= 3 || (v[3] is list && v[3].size() <= lim)) &&
+            (m <= 4 || (
+              (v[4] is list && v[4].size() <= lim) &&
+              (m <= 5 || (v[5] is list && v[5].size() <= lim)) &&
+              (m <= 6 || (v[6] is list && v[6].size() <= lim)) &&
+              (m <= 7 || (v[7] is list && v[7].size() <= lim)) &&
+              (m <= 8 || (
+                (v[8] is list && v[8].size() <= lim) &&
+                (m <= 9 || (v[9] is list && v[9].size() <= lim)) &&
+                (m <= 10 || (v[10] is list && v[10].size() <= lim)) &&
+                (m <= 11 || (v[11] is list && v[11].size() <= lim)) &&
+                (m <= 12 || (v[12] is list && v[12].size() <= lim)) &&
+                (m <= 13 || (v[13] is list && v[13].size() <= lim))
+              ))
+            ))
+          ))
+        ));
+    }
+
+    // Single-pass validation of snapshot.utypes (<=10, <=maxTypes, all valid names) AND snapshot.custom (<=14 keys, allowed keys only, list <= maxFields)
+    function isValidSnapshotEntries(snap, uLen, hasC, maxFields) {
+      let allowed = uLen > 0
+        ? allowedCustomKeys(snap.utypes, uLen)
+        : [
+            'شباك 3 مجاري نظامي',
+            'شباك 2.5 نظامي',
+            'واجهات 2.5 بدون صندوق',
+            'شباك 3 مجاري بدون صندوق'
+          ];
+      let lim = maxFields == -1 ? 500 : maxFields;
+      return !('' in allowed) &&
+        (
+          !hasC ||
+          snap.custom.size() == 0 ||
           (
-            planBaseMaxCustomTypes(get(/databases/$(database)/documents/plans/$(tenantData.planId)).data) +
-            tenantExtraTypesQuota(tenantData)
-          ) <= 10
+            maxFields >= -1 &&
+            snap.custom.size() <= 14 &&
+            snap.custom.keys().hasOnly(allowed) &&
+            checkCustomValues(snap.custom.values(), snap.custom.size(), lim)
+          )
         );
     }
 
-    function isValidCustomFieldList(customMap, keyName, maxAllowed) {
-      return !(keyName in customMap) ||
+    function isValidSnapshotMap(snap, maxTypes, maxFields) {
+      let hasU = 'utypes' in snap;
+      let hasC = 'custom' in snap;
+      let uLen = hasU ? (snap.utypes is list ? snap.utypes.size() : -1) : 0;
+      return (!hasU || (uLen >= 0 && uLen <= 10 && (maxTypes == -1 || uLen <= maxTypes))) &&
+        (!hasC || snap.custom is map) &&
         (
-          customMap[keyName] is list &&
-          (maxAllowed == -1 ? customMap[keyName].size() <= 500 : customMap[keyName].size() <= maxAllowed)
+          (uLen == 0 && (!hasC || snap.custom.size() == 0)) ||
+          isValidSnapshotEntries(snap, uLen, hasC, maxFields)
         );
     }
 
-    function utypeNameAt(projectData, idx) {
-      return ('utypes' in projectData.snapshot &&
-        projectData.snapshot.utypes is list &&
-        projectData.snapshot.utypes.size() > idx &&
-        projectData.snapshot.utypes[idx] is map &&
-        'name' in projectData.snapshot.utypes[idx] &&
-        projectData.snapshot.utypes[idx].name is string)
-        ? projectData.snapshot.utypes[idx].name
-        : 'شباك 3 مجاري نظامي';
+    function isValidSnapshotLimits(snap, maxTypes, maxFields) {
+      return snap is map &&
+        snap.keys().size() <= 30 &&
+        isValidSnapshotMap(snap, maxTypes, maxFields);
     }
 
-    // Exact allowed custom map keys: ONLY the 4 built-in window types + existing utypes (0..9)
-    function allowedCustomKeys(projectData) {
-      return [
-        'شباك 3 مجاري نظامي',
-        'شباك 2.5 نظامي',
-        'واجهات 2.5 بدون صندوق',
-        'شباك 3 مجاري بدون صندوق',
-        utypeNameAt(projectData, 0),
-        utypeNameAt(projectData, 1),
-        utypeNameAt(projectData, 2),
-        utypeNameAt(projectData, 3),
-        utypeNameAt(projectData, 4),
-        utypeNameAt(projectData, 5),
-        utypeNameAt(projectData, 6),
-        utypeNameAt(projectData, 7),
-        utypeNameAt(projectData, 8),
-        utypeNameAt(projectData, 9)
-      ];
-    }
-
-    // Strict structural check: omitted custom == empty map; present non-map, unknown keys, or non-list values MUST be rejected!
+    // Strict structural check for admin writes (up to 10 custom types, up to 500 custom fields per type)
     function hasValidCustomMapShape(projectData) {
-      return !('custom' in projectData.snapshot) ||
-        (
-          projectData.snapshot.custom is map &&
-          projectData.snapshot.custom.keys().size() <= 14 &&
-          projectData.snapshot.custom.keys().hasOnly(allowedCustomKeys(projectData)) &&
-          isValidCustomFieldList(projectData.snapshot.custom, 'شباك 3 مجاري نظامي', -1) &&
-          isValidCustomFieldList(projectData.snapshot.custom, 'شباك 2.5 نظامي', -1) &&
-          isValidCustomFieldList(projectData.snapshot.custom, 'واجهات 2.5 بدون صندوق', -1) &&
-          isValidCustomFieldList(projectData.snapshot.custom, 'شباك 3 مجاري بدون صندوق', -1) &&
-          isValidCustomFieldList(projectData.snapshot.custom, utypeNameAt(projectData, 0), -1) &&
-          isValidCustomFieldList(projectData.snapshot.custom, utypeNameAt(projectData, 1), -1) &&
-          isValidCustomFieldList(projectData.snapshot.custom, utypeNameAt(projectData, 2), -1) &&
-          isValidCustomFieldList(projectData.snapshot.custom, utypeNameAt(projectData, 3), -1) &&
-          isValidCustomFieldList(projectData.snapshot.custom, utypeNameAt(projectData, 4), -1) &&
-          isValidCustomFieldList(projectData.snapshot.custom, utypeNameAt(projectData, 5), -1) &&
-          isValidCustomFieldList(projectData.snapshot.custom, utypeNameAt(projectData, 6), -1) &&
-          isValidCustomFieldList(projectData.snapshot.custom, utypeNameAt(projectData, 7), -1) &&
-          isValidCustomFieldList(projectData.snapshot.custom, utypeNameAt(projectData, 8), -1) &&
-          isValidCustomFieldList(projectData.snapshot.custom, utypeNameAt(projectData, 9), -1)
-        );
+      return isValidSnapshotLimits(projectData.snapshot, 10, -1);
     }
 
-    // Zero-loop, zero-bypass server-side enforcement of maxCustomFieldsPerType across all 4 built-in + up to 10 custom types
-    function customFieldsWithinLimit(projectData, maxFields) {
-      return hasValidUtypesShape(projectData) &&
-        hasValidCustomMapShape(projectData) && (
-          !('custom' in projectData.snapshot) ||
-          (
-            projectData.snapshot.custom.keys().hasOnly(allowedCustomKeys(projectData)) &&
-            isValidCustomFieldList(projectData.snapshot.custom, 'شباك 3 مجاري نظامي', maxFields) &&
-            isValidCustomFieldList(projectData.snapshot.custom, 'شباك 2.5 نظامي', maxFields) &&
-            isValidCustomFieldList(projectData.snapshot.custom, 'واجهات 2.5 بدون صندوق', maxFields) &&
-            isValidCustomFieldList(projectData.snapshot.custom, 'شباك 3 مجاري بدون صندوق', maxFields) &&
-            isValidCustomFieldList(projectData.snapshot.custom, utypeNameAt(projectData, 0), maxFields) &&
-            isValidCustomFieldList(projectData.snapshot.custom, utypeNameAt(projectData, 1), maxFields) &&
-            isValidCustomFieldList(projectData.snapshot.custom, utypeNameAt(projectData, 2), maxFields) &&
-            isValidCustomFieldList(projectData.snapshot.custom, utypeNameAt(projectData, 3), maxFields) &&
-            isValidCustomFieldList(projectData.snapshot.custom, utypeNameAt(projectData, 4), maxFields) &&
-            isValidCustomFieldList(projectData.snapshot.custom, utypeNameAt(projectData, 5), maxFields) &&
-            isValidCustomFieldList(projectData.snapshot.custom, utypeNameAt(projectData, 6), maxFields) &&
-            isValidCustomFieldList(projectData.snapshot.custom, utypeNameAt(projectData, 7), maxFields) &&
-            isValidCustomFieldList(projectData.snapshot.custom, utypeNameAt(projectData, 8), maxFields) &&
-            isValidCustomFieldList(projectData.snapshot.custom, utypeNameAt(projectData, 9), maxFields)
-          )
-        );
-    }
-
+    // Retained named helper for plan custom-field checks
     function planAllowsCustomFields(tenantData, projectData) {
-      return hasValidUtypesShape(projectData) &&
-        hasValidCustomMapShape(projectData) && (
-          (tenantData.role == 'admin' && isOwnerAdmin()) ||
-          (
-            (tenantData.planId == 'trial' || tenantData.subscriptionStatus != 'active') &&
-            customFieldsWithinLimit(projectData, 2)
-          ) ||
-          (
-            tenantData.subscriptionStatus == 'active' &&
-            tenantData.planId != 'trial' &&
-            exists(/databases/$(database)/documents/plans/$(tenantData.planId)) &&
-            customFieldsWithinLimit(
-              projectData,
-              planMaxCustomFieldsPerType(get(/databases/$(database)/documents/plans/$(tenantData.planId)).data)
-            )
-          )
+      let t = tenantData;
+      let maxFields = (t.role == 'admin' && isOwnerAdmin())
+        ? -1
+        : (
+            (t.planId == 'trial' || t.subscriptionStatus != 'active')
+              ? 2
+              : (
+                  exists(/databases/$(database)/documents/plans/$(t.planId))
+                    ? planMaxCustomFieldsPerType(get(/databases/$(database)/documents/plans/$(t.planId)).data)
+                    : -2
+                )
+          );
+      return isValidSnapshotLimits(projectData.snapshot, 10, maxFields);
+    }
+
+    // Dedicated single-read, single-pass project create gate for tenant owners
+    function canTenantCreateWithPlan(tenantId, t, snap) {
+      let cnt = tenantProjectCount(t);
+      let isTrial = t.planId == 'trial';
+      let hasPlan = !isTrial && exists(/databases/$(database)/documents/plans/$(t.planId));
+      let planData = hasPlan ? get(/databases/$(database)/documents/plans/$(t.planId)).data : null;
+      let isPaidActive = !isTrial && t.subscriptionStatus == 'active';
+      let baseTypes = (isPaidActive && hasPlan) ? planBaseMaxCustomTypes(planData) : 0;
+      let maxTypes = (isPaidActive && hasPlan)
+        ? (baseTypes == -1 ? 10 : baseTypes + (planAllowsExtraTypesAddon(planData) ? tenantExtraTypesQuota(t) : 0))
+        : 0;
+      let maxFields = isPaidActive ? (hasPlan ? planMaxCustomFieldsPerType(planData) : -2) : 2;
+      return ((isTrial && cnt < 25) || (hasPlan && planMaxProjectsAllows(cnt, planData))) &&
+        getAfter(/databases/$(database)/documents/tenants/$(tenantId)).data.projectCount == cnt + 1 &&
+        isValidSnapshotLimits(snap, maxTypes, maxFields);
+    }
+
+    function canTenantCreateProject(tenantId, snap) {
+      let t = get(/databases/$(database)/documents/tenants/$(tenantId)).data;
+      return hasNonAdminTenantAccess(t) &&
+        canTenantCreateWithPlan(tenantId, t, snap);
+    }
+
+    // Dedicated single-read, single-pass project update gate for tenant owners (zero plan reads for trial/non-active!)
+    function canTenantUpdateWithPlan(t, snap) {
+      let isPaidActive = t.subscriptionStatus == 'active' && t.planId != 'trial';
+      let hasPlan = isPaidActive && exists(/databases/$(database)/documents/plans/$(t.planId));
+      let planData = hasPlan ? get(/databases/$(database)/documents/plans/$(t.planId)).data : null;
+      let baseTypes = hasPlan ? planBaseMaxCustomTypes(planData) : 0;
+      let maxTypes = hasPlan
+        ? (baseTypes == -1 ? 10 : baseTypes + (planAllowsExtraTypesAddon(planData) ? tenantExtraTypesQuota(t) : 0))
+        : 0;
+      let maxFields = isPaidActive ? (hasPlan ? planMaxCustomFieldsPerType(planData) : -2) : 2;
+      return isValidSnapshotLimits(snap, maxTypes, maxFields);
+    }
+
+    function canTenantUpdateProject(tenantId, snap) {
+      let t = get(/databases/$(database)/documents/tenants/$(tenantId)).data;
+      return hasNonAdminTenantAccess(t) &&
+        canTenantUpdateWithPlan(t, snap);
+    }
+
+    function canTenantDeleteProject(tenantId) {
+      let tData = get(/databases/$(database)/documents/tenants/$(tenantId)).data;
+      let cnt = tenantProjectCount(tData);
+      return hasActiveTenantAccess(tData) &&
+        (
+          cnt == 0 ||
+          getAfter(/databases/$(database)/documents/tenants/$(tenantId)).data.projectCount == cnt - 1
         );
     }
 
     // ==================== VALIDATION BLUEPRINTS ====================
     // Public non-sensitive config ONLY (CliQ & WhatsApp — never contains secrets or webhook URLs)
     function isValidPlatformConfig(data) {
-      return data.keys().hasAll([
+      let d = data;
+      return d.keys().hasAll([
           'whatsappPhone', 'cliqAlias', 'cliqBankName', 'cliqHolderName',
           'trialDaysDefault', 'supportNote', 'updatedBy', 'updatedAt'
         ]) &&
-        data.keys().hasOnly([
+        d.keys().hasOnly([
           'whatsappPhone', 'cliqAlias', 'cliqBankName', 'cliqHolderName',
           'trialDaysDefault', 'supportNote', 'updatedBy', 'updatedAt'
         ]) &&
-        isValidString(data.whatsappPhone, 5, 30) &&
-        isValidString(data.cliqAlias, 0, 100) &&
-        isValidString(data.cliqBankName, 0, 100) &&
-        isValidString(data.cliqHolderName, 0, 120) &&
+        isValidString(d.whatsappPhone, 5, 30) &&
+        isValidString(d.cliqAlias, 0, 100) &&
+        isValidString(d.cliqBankName, 0, 100) &&
+        isValidString(d.cliqHolderName, 0, 120) &&
         data.trialDaysDefault is int && data.trialDaysDefault == 7 &&
-        isValidString(data.supportNote, 0, 500) &&
-        isValidId(data.updatedBy) &&
-        data.updatedAt is timestamp;
+        isValidString(d.supportNote, 0, 500) &&
+        isValidId(d.updatedBy) &&
+        d.updatedAt is timestamp;
     }
 
     function isValidPlan(data) {
-      return data.keys().hasAll([
+      let d = data;
+      return d.keys().hasAll([
           'id', 'name', 'priceLabel', 'priceMonthlyJod', 'maxProjects',
           'allowExport', 'allowCustomTypes', 'active', 'sortOrder', 'features', 'updatedAt'
         ]) &&
-        data.keys().hasOnly([
+        d.keys().hasOnly([
           'id', 'name', 'priceLabel', 'priceMonthlyJod', 'maxProjects',
           'allowExport', 'allowCustomTypes', 'maxCustomTypes', 'maxCustomFieldsPerType',
           'allowExtraTypesAddon', 'extraTypesPackSize', 'extraTypesPackPriceJod',
           'active', 'sortOrder', 'features', 'updatedAt'
         ]) &&
-        isValidId(data.id) &&
-        data.id.size() <= 40 &&
-        isValidString(data.name, 1, 80) &&
-        isValidString(data.priceLabel, 1, 60) &&
-        (data.priceMonthlyJod is int || data.priceMonthlyJod is float) &&
-        data.priceMonthlyJod >= 0 && data.priceMonthlyJod <= 10000 &&
-        data.maxProjects is int && data.maxProjects >= -1 && data.maxProjects <= 100000 &&
-        data.allowExport is bool &&
-        data.allowCustomTypes is bool &&
-        (!('maxCustomTypes' in data) || (data.maxCustomTypes is int && data.maxCustomTypes >= -1 && data.maxCustomTypes <= 10)) &&
-        (!('maxCustomFieldsPerType' in data) || (data.maxCustomFieldsPerType is int && data.maxCustomFieldsPerType >= -1 && data.maxCustomFieldsPerType <= 500)) &&
-        (!('allowExtraTypesAddon' in data) || data.allowExtraTypesAddon is bool) &&
-        (!('extraTypesPackSize' in data) || (data.extraTypesPackSize is int && data.extraTypesPackSize >= 0 && data.extraTypesPackSize <= 10)) &&
-        (!('extraTypesPackPriceJod' in data) || ((data.extraTypesPackPriceJod is int || data.extraTypesPackPriceJod is float) && data.extraTypesPackPriceJod >= 0 && data.extraTypesPackPriceJod <= 10000)) &&
-        data.active is bool &&
-        data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 100 &&
-        data.features is list && data.features.size() <= 12 &&
-        (data.features.size() == 0 || (data.features[0] is string && data.features[0].size() <= 140)) &&
-        data.updatedAt is timestamp;
+        isValidId(d.id) &&
+        d.id.size() <= 40 &&
+        isValidString(d.name, 1, 80) &&
+        isValidString(d.priceLabel, 1, 60) &&
+        (d.priceMonthlyJod is int || d.priceMonthlyJod is float) &&
+        d.priceMonthlyJod >= 0 && d.priceMonthlyJod <= 10000 &&
+        d.maxProjects is int && d.maxProjects >= -1 && d.maxProjects <= 100000 &&
+        d.allowExport is bool &&
+        d.allowCustomTypes is bool &&
+        (!('maxCustomTypes' in d) || (d.maxCustomTypes is int && d.maxCustomTypes >= -1 && d.maxCustomTypes <= 10)) &&
+        (!('maxCustomFieldsPerType' in d) || (d.maxCustomFieldsPerType is int && d.maxCustomFieldsPerType >= -1 && d.maxCustomFieldsPerType <= 500)) &&
+        (!('allowExtraTypesAddon' in d) || d.allowExtraTypesAddon is bool) &&
+        (!('extraTypesPackSize' in d) || (d.extraTypesPackSize is int && d.extraTypesPackSize >= 0 && d.extraTypesPackSize <= 10)) &&
+        (!('extraTypesPackPriceJod' in d) || ((d.extraTypesPackPriceJod is int || d.extraTypesPackPriceJod is float) && d.extraTypesPackPriceJod >= 0 && d.extraTypesPackPriceJod <= 10000)) &&
+        d.active is bool &&
+        d.sortOrder is int && d.sortOrder >= 0 && d.sortOrder <= 100 &&
+        d.features is list && d.features.size() <= 12 &&
+        (d.features.size() == 0 || (d.features[0] is string && d.features[0].size() <= 140)) &&
+        d.updatedAt is timestamp;
     }
 
     function isValidTenant(data, expectedUid) {
-      return data.keys().hasAll([
+      let d = data;
+      return d.keys().hasAll([
           'ownerUid', 'email', 'displayName', 'workshopName', 'phone',
           'role', 'subscriptionStatus', 'planId', 'trialDays',
           'activeUntil', 'adminNote', 'createdAt', 'updatedAt'
         ]) &&
-        data.keys().hasOnly([
+        d.keys().hasOnly([
           'ownerUid', 'email', 'displayName', 'workshopName', 'phone',
           'role', 'subscriptionStatus', 'planId', 'trialDays',
           'trialExtendedAt', 'trialExtensionDays',
           'activatedAt', 'subscriptionDays',
           'activeUntil', 'adminNote', 'projectCount', 'lastProjectActionId',
-          'extraCustomTypesQuota', 'createdAt', 'updatedAt'
+          'extraCustomTypesQuota', 'pendingSubRequestId', 'pendingAddonRequestId',
+          'requestLocksReconciled',
+          'createdAt', 'updatedAt'
         ]) &&
-        isValidId(data.ownerUid) &&
-        data.ownerUid == expectedUid &&
-        isValidString(data.email, 3, 200) &&
-        isValidString(data.displayName, 0, 120) &&
-        isValidString(data.workshopName, 0, 120) &&
-        isValidString(data.phone, 0, 30) &&
-        data.role in ['owner', 'admin'] &&
-        data.subscriptionStatus in ['trialing', 'pending_payment', 'active', 'expired', 'suspended'] &&
-        isValidId(data.planId) && data.planId.size() <= 40 &&
-        data.trialDays is int && data.trialDays >= 0 && data.trialDays <= 3650 &&
-        (data.activeUntil == null || data.activeUntil is timestamp) &&
+        isValidId(d.ownerUid) &&
+        d.ownerUid == expectedUid &&
+        isValidString(d.email, 3, 200) &&
+        isValidString(d.displayName, 0, 120) &&
+        isValidString(d.workshopName, 0, 120) &&
+        isValidString(d.phone, 0, 30) &&
+        d.role in ['owner', 'admin'] &&
+        d.subscriptionStatus in ['trialing', 'pending_payment', 'active', 'expired', 'suspended'] &&
+        isValidId(d.planId) && d.planId.size() <= 40 &&
+        d.trialDays is int && d.trialDays >= 0 && d.trialDays <= 3650 &&
+        (d.activeUntil == null || d.activeUntil is timestamp) &&
         (
-          (!('activatedAt' in data) && !('subscriptionDays' in data)) ||
+          (!('activatedAt' in d) && !('subscriptionDays' in d)) ||
           (
-            'activatedAt' in data &&
-            data.activatedAt is timestamp &&
-            'subscriptionDays' in data &&
-            isValidSubscriptionDays(data.subscriptionDays) &&
-            data.activeUntil == null
+            'activatedAt' in d &&
+            d.activatedAt is timestamp &&
+            'subscriptionDays' in d &&
+            isValidSubscriptionDays(d.subscriptionDays) &&
+            d.activeUntil == null
           )
         ) &&
         (
-          (!('trialExtendedAt' in data) && !('trialExtensionDays' in data)) ||
+          (!('trialExtendedAt' in d) && !('trialExtensionDays' in d)) ||
           (
-            'trialExtendedAt' in data &&
-            data.trialExtendedAt is timestamp &&
-            'trialExtensionDays' in data &&
-            isValidTrialExtensionDays(data.trialExtensionDays)
+            'trialExtendedAt' in d &&
+            d.trialExtendedAt is timestamp &&
+            'trialExtensionDays' in d &&
+            isValidTrialExtensionDays(d.trialExtensionDays)
           )
         ) &&
-        isValidString(data.adminNote, 0, 500) &&
-        (!('projectCount' in data) || (data.projectCount is int && data.projectCount >= 0 && data.projectCount <= 100000)) &&
-        (!('lastProjectActionId' in data) || isValidString(data.lastProjectActionId, 0, 128)) &&
-        (!('extraCustomTypesQuota' in data) || (data.extraCustomTypesQuota is int && data.extraCustomTypesQuota >= 0 && data.extraCustomTypesQuota <= 200)) &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
+        isValidString(d.adminNote, 0, 500) &&
+        (!('projectCount' in d) || (d.projectCount is int && d.projectCount >= 0 && d.projectCount <= 100000)) &&
+        (!('lastProjectActionId' in d) || isValidString(d.lastProjectActionId, 0, 128)) &&
+        (!('extraCustomTypesQuota' in d) || (d.extraCustomTypesQuota is int && d.extraCustomTypesQuota >= 0 && d.extraCustomTypesQuota <= 200)) &&
+        (!('pendingSubRequestId' in d) || d.pendingSubRequestId == '' || isValidId(d.pendingSubRequestId)) &&
+        (!('pendingAddonRequestId' in d) || d.pendingAddonRequestId == '' || isValidId(d.pendingAddonRequestId)) &&
+        (!('requestLocksReconciled' in d) || d.requestLocksReconciled is bool) &&
+        d.createdAt is timestamp &&
+        d.updatedAt is timestamp;
+    }
+
+    // Role-scoped delta validators for tenant updates (identical constraints to isValidTenant, zero Phase-1 bloat across unrelated fields)
+    function isValidOwnerTenantFields(d, keys) {
+      return (!('displayName' in keys) || (d.displayName is string && d.displayName.size() <= 120)) &&
+        (!('workshopName' in keys) || (d.workshopName is string && d.workshopName.size() <= 120)) &&
+        (!('phone' in keys) || (d.phone is string && d.phone.size() <= 30)) &&
+        (!('projectCount' in keys) || (d.projectCount is int && d.projectCount >= 0 && d.projectCount <= 100000)) &&
+        (!('lastProjectActionId' in keys) || (d.lastProjectActionId is string && d.lastProjectActionId.size() <= 128));
+    }
+
+    function isValidAdminTenantFields(d, eq, ps, pa) {
+      let pc = d.get('projectCount', 0);
+      let la = d.get('lastProjectActionId', '');
+      return d.displayName is string && d.displayName.size() <= 120 &&
+        d.workshopName is string && d.workshopName.size() <= 120 &&
+        d.phone is string && d.phone.size() <= 30 &&
+        d.planId.matches('^[a-zA-Z0-9_\\-]{1,40}$') &&
+        d.adminNote is string && d.adminNote.size() <= 500 &&
+        pc is int && pc >= 0 && pc <= 100000 &&
+        la is string && la.size() <= 128 &&
+        eq is int && eq >= 0 && eq <= 200 &&
+        ps.matches('^[a-zA-Z0-9_\\-]{0,128}$') &&
+        pa.matches('^[a-zA-Z0-9_\\-]{0,128}$');
+    }
+
+    // Core project schema validation (snapshot utypes + custom validated in ONE single pass via isValidSnapshotLimits)
+    function isValidProjectBase(d, tenantId) {
+      return d.keys().size() == 8 &&
+        d.keys().hasAll([
+          'ownerUid', 'name', 'windowType', 'unit', 'windowCount',
+          'snapshot', 'createdAt', 'updatedAt'
+        ]) &&
+        d.ownerUid == tenantId &&
+        d.name is string && d.name.size() >= 1 && d.name.size() <= 120 &&
+        d.windowType is string && d.windowType.size() >= 1 && d.windowType.size() <= 100 &&
+        d.unit in ['m', 'cm', 'mm'] &&
+        d.windowCount is int && d.windowCount >= 0 && d.windowCount <= 1000;
     }
 
     function isValidProject(data, tenantId) {
-      return data.keys().hasAll([
-          'ownerUid', 'name', 'windowType', 'unit', 'windowCount',
-          'snapshot', 'createdAt', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
-          'ownerUid', 'name', 'windowType', 'unit', 'windowCount',
-          'snapshot', 'createdAt', 'updatedAt'
-        ]) &&
-        isValidId(data.ownerUid) &&
-        data.ownerUid == tenantId &&
-        isValidString(data.name, 1, 120) &&
-        isValidString(data.windowType, 1, 100) &&
-        data.unit in ['m', 'cm', 'mm'] &&
-        data.windowCount is int && data.windowCount >= 0 && data.windowCount <= 1000 &&
-        data.snapshot is map && data.snapshot.keys().size() <= 30 &&
-        hasValidUtypesShape(data) &&
-        hasValidCustomMapShape(data) &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
+      let d = data;
+      return isValidProjectBase(d, tenantId) && isValidSnapshotLimits(d.snapshot, 10, -1);
     }
 
-    function isValidActivationRequest(data) {
-      return data.keys().hasAll([
+    function isValidProjectUpdateBase(inc, ex) {
+      let diff = inc.diff(ex);
+      let keys = diff.affectedKeys();
+      return diff.removedKeys().size() == 0 &&
+        keys.hasOnly(['name', 'windowType', 'unit', 'windowCount', 'snapshot', 'updatedAt']) &&
+        inc.updatedAt == request.time &&
+        (!('name' in keys) || (inc.name is string && inc.name.size() >= 1 && inc.name.size() <= 120)) &&
+        (!('windowType' in keys) || (inc.windowType is string && inc.windowType.size() >= 1 && inc.windowType.size() <= 100)) &&
+        (!('unit' in keys) || inc.unit in ['m', 'cm', 'mm']) &&
+        (!('windowCount' in keys) || (inc.windowCount is int && inc.windowCount >= 0 && inc.windowCount <= 1000));
+    }
+
+    function canCreateProject(tenantId, projectId) {
+      let isAdm = request.auth.token.email.lower() == 'xtashtoush@gmail.com';
+      let inc = request.resource.data;
+      return isValidPathId(tenantId) &&
+        isValidPathId(projectId) &&
+        (request.auth.uid == tenantId || isAdm) &&
+        inc.createdAt == request.time &&
+        inc.updatedAt == request.time &&
+        isValidProjectBase(inc, tenantId) &&
+        (
+          isAdm
+            ? isValidSnapshotLimits(inc.snapshot, 10, -1)
+            : (
+                exists(/databases/$(database)/documents/tenants/$(tenantId)) &&
+                canTenantCreateProject(tenantId, inc.snapshot)
+              )
+        );
+    }
+
+    function canUpdateProject(tenantId, projectId) {
+      let isAdm = request.auth.token.email.lower() == 'xtashtoush@gmail.com';
+      let inc = request.resource.data;
+      return isValidPathId(tenantId) &&
+        isValidPathId(projectId) &&
+        (request.auth.uid == tenantId || isAdm) &&
+        isValidProjectUpdateBase(inc, resource.data) &&
+        (
+          isAdm
+            ? isValidSnapshotLimits(inc.snapshot, 10, -1)
+            : (
+                exists(/databases/$(database)/documents/tenants/$(tenantId)) &&
+                canTenantUpdateProject(tenantId, inc.snapshot)
+              )
+        );
+    }
+
+    function isValidNewActivationRequest(d) {
+      return d.keys().hasAll([
           'tenantId', 'ownerUid', 'email', 'workshopName', 'phone',
           'planId', 'billingCycle', 'cliqNote', 'status', 'reviewedBy',
           'createdAt', 'updatedAt'
         ]) &&
-        data.keys().hasOnly([
+        d.keys().hasOnly([
           'tenantId', 'ownerUid', 'email', 'workshopName', 'phone',
           'planId', 'billingCycle', 'cliqNote', 'status', 'reviewedBy',
           'requestType', 'extraTypesCount', 'addonPriceJod',
           'createdAt', 'updatedAt'
         ]) &&
-        isValidId(data.tenantId) &&
-        isValidId(data.ownerUid) &&
-        data.tenantId == data.ownerUid &&
-        isValidString(data.email, 3, 200) &&
-        isValidString(data.workshopName, 1, 120) &&
-        isValidString(data.phone, 0, 30) &&
-        isValidId(data.planId) && data.planId.size() <= 40 &&
-        data.billingCycle in ['monthly', 'quarterly', 'yearly'] &&
-        isValidString(data.cliqNote, 0, 300) &&
-        data.status in ['pending', 'approved', 'rejected'] &&
-        isValidString(data.reviewedBy, 0, 128) &&
-        (!('requestType' in data) || data.requestType in ['subscription', 'extra_types_addon']) &&
-        (!('extraTypesCount' in data) || (data.extraTypesCount is int && data.extraTypesCount >= 0 && data.extraTypesCount <= 10)) &&
-        (!('addonPriceJod' in data) || ((data.addonPriceJod is int || data.addonPriceJod is float) && data.addonPriceJod >= 0 && data.addonPriceJod <= 10000)) &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
+        d.email is string && d.email.size() <= 200 &&
+        d.workshopName is string && d.workshopName.size() >= 1 && d.workshopName.size() <= 120 &&
+        d.phone is string && d.phone.size() <= 30 &&
+        isValidId(d.planId) && d.planId.size() <= 40 &&
+        d.billingCycle in ['monthly', 'quarterly', 'yearly'] &&
+        d.cliqNote is string && d.cliqNote.size() <= 300 &&
+        (!('requestType' in d) || d.requestType in ['subscription', 'extra_types_addon']) &&
+        (!('extraTypesCount' in d) || (d.extraTypesCount is int && d.extraTypesCount >= 0 && d.extraTypesCount <= 10)) &&
+        (!('addonPriceJod' in d) || ((d.addonPriceJod is int || d.addonPriceJod is float) && d.addonPriceJod >= 0 && d.addonPriceJod <= 10000));
+    }
+
+    function isValidActivationRequest(data) {
+      let d = data;
+      return isValidNewActivationRequest(d) &&
+        d.tenantId == d.ownerUid &&
+        d.email.size() >= 3 &&
+        d.status in ['pending', 'approved', 'rejected'] &&
+        d.reviewedBy is string && d.reviewedBy.size() <= 128 &&
+        d.createdAt is timestamp &&
+        d.updatedAt is timestamp;
     }
 
     function isValidAuditLog(data) {
-      return data.keys().hasAll([
+      let d = data;
+      return d.keys().hasAll([
           'actorUid', 'actorEmail', 'action', 'targetTenantId', 'details', 'createdAt'
         ]) &&
-        data.keys().hasOnly([
+        d.keys().hasOnly([
           'actorUid', 'actorEmail', 'action', 'targetTenantId', 'details',
           'beforeState', 'afterState', 'createdAt'
         ]) &&
-        isValidId(data.actorUid) &&
-        data.actorUid == request.auth.uid &&
-        isValidString(data.actorEmail, 3, 200) &&
-        isValidString(data.action, 1, 80) &&
-        isValidString(data.targetTenantId, 0, 128) &&
-        isValidString(data.details, 0, 500) &&
-        (!('beforeState' in data) || isValidString(data.beforeState, 0, 600)) &&
-        (!('afterState' in data) || isValidString(data.afterState, 0, 600)) &&
-        data.createdAt is timestamp;
+        isValidId(d.actorUid) &&
+        d.actorUid == request.auth.uid &&
+        isValidString(d.actorEmail, 3, 200) &&
+        isValidString(d.action, 1, 80) &&
+        isValidString(d.targetTenantId, 0, 128) &&
+        isValidString(d.details, 0, 500) &&
+        (!('beforeState' in d) || isValidString(d.beforeState, 0, 600)) &&
+        (!('afterState' in d) || isValidString(d.afterState, 0, 600)) &&
+        d.createdAt is timestamp;
+    }
+
+    // ==================== TENANT UPDATE ACTION HELPERS (SINGLE-PASS, SHORT-CIRCUIT FIRST) ====================
+    function isReqTerminal(pid) {
+      let p = /databases/$(database)/documents/activation_requests/$(pid);
+      return !exists(p) || getAfter(p).data.status != 'pending';
+    }
+
+    function adminCanLeavePendingPayment(pid) {
+      return pid == '' || isReqTerminal(pid);
+    }
+
+    // Single-pass status transition guard for Branch A2 (evaluates hasValidPaidSubscription & hasValidTrialAccess ONCE each)
+    function canAdminSetStatusA2(inc, ex, keys) {
+      return !('subscriptionStatus' in keys) ||
+        inc.subscriptionStatus == 'suspended' ||
+        (
+          (
+            (inc.subscriptionStatus in ['active', 'trialing'] && ex.subscriptionStatus in ['suspended', 'pending_payment']) ||
+            (inc.subscriptionStatus == 'expired' && ex.subscriptionStatus in ['suspended', 'pending_payment', 'trialing', 'active'])
+          ) &&
+          (inc.subscriptionStatus == 'trialing' || hasValidPaidSubscription(ex) == (inc.subscriptionStatus == 'active')) &&
+          (inc.subscriptionStatus == 'active' || hasValidTrialAccess(ex) == (inc.subscriptionStatus == 'trialing'))
+        );
+    }
+
+    function canAdminUpdateTenant(tenantId, inc, ex, keys) {
+      let exSub = ex.get('pendingSubRequestId', '');
+      let incSub = inc.get('pendingSubRequestId', '');
+      let exAddon = ex.get('pendingAddonRequestId', '');
+      let incAddon = inc.get('pendingAddonRequestId', '');
+      let eq = inc.get('extraCustomTypesQuota', 0);
+      let isA4 = 'requestLocksReconciled' in inc &&
+        inc.requestLocksReconciled == true &&
+        keys.hasOnly([
+          'requestLocksReconciled', 'pendingSubRequestId', 'pendingAddonRequestId',
+          'adminNote', 'updatedAt'
+        ]) &&
+        (inc.subscriptionStatus != 'pending_payment' || incSub != '');
+      return isValidAdminTenantFields(inc, eq, incSub, incAddon) &&
+        (!('extraCustomTypesQuota' in keys) || adminExtraQuotaWithinCap(inc.planId, eq)) &&
+        adminLockOp(exSub, incSub, tenantId, isA4, 'subscription') &&
+        adminLockOp(exAddon, incAddon, tenantId, isA4, 'extra_types_addon') &&
+        (
+          // Branch A4: Owner Admin Dedicated Legacy Request-Lock Reconciliation
+          isA4 ||
+          (
+            // Branch A1: Owner Admin Subscription Activation / Renewal (STRICT SERVER TIME)
+            'activatedAt' in inc &&
+            incoming().activatedAt == request.time &&
+            keys.hasOnly([
+              'subscriptionStatus', 'planId', 'activatedAt', 'subscriptionDays',
+              'activeUntil', 'extraCustomTypesQuota', 'pendingSubRequestId',
+              'adminNote', 'updatedAt'
+            ]) &&
+            inc.subscriptionStatus == 'active' &&
+            inc.planId != 'trial' &&
+            inc.planId != 'owner_free' &&
+            isValidSubscriptionDays(incoming().subscriptionDays) &&
+            incoming().activeUntil == null
+          ) ||
+          (
+            // Branch A3: Owner Admin Explicit Server-Timed Trial Extension
+            'trialExtendedAt' in keys &&
+            keys.hasOnly([
+              'subscriptionStatus', 'trialExtendedAt', 'trialExtensionDays',
+              'adminNote', 'updatedAt'
+            ]) &&
+            ex.role == 'owner' &&
+            ex.planId == 'trial' &&
+            ex.subscriptionStatus in ['trialing', 'expired', 'pending_payment'] &&
+            !('activatedAt' in ex) &&
+            !('subscriptionDays' in ex) &&
+            ex.activeUntil == null &&
+            inc.subscriptionStatus == 'trialing' &&
+            incoming().trialExtendedAt == request.time &&
+            isValidTrialExtensionDays(incoming().trialExtensionDays)
+          ) ||
+          (
+            // Branch A2: Owner Admin Non-Activation Operations (keys.hasOnly strictly excludes activatedAt/subscriptionDays/trialExtendedAt/trialExtensionDays)
+            keys.hasOnly([
+              'workshopName', 'phone', 'displayName', 'subscriptionStatus',
+              'adminNote', 'projectCount', 'lastProjectActionId',
+              'extraCustomTypesQuota', 'pendingSubRequestId', 'pendingAddonRequestId',
+              'updatedAt'
+            ]) &&
+            canAdminSetStatusA2(inc, ex, keys) &&
+            (
+              // Cannot transition away from pending_payment (except suspend) while pendingSubRequestId still references a live pending request
+              ex.subscriptionStatus != 'pending_payment' ||
+              inc.subscriptionStatus in ['pending_payment', 'suspended'] ||
+              adminCanLeavePendingPayment(incSub)
+            )
+          )
+        );
+    }
+
+    // Combined owner subscription-pointer handler: T-Sub (new atomic request) OR T-BindLegacy (existing legacy pending doc)
+    function canOwnerChangeSubPtr(tenantId, inc, ex, keys) {
+      let reqId = inc.pendingSubRequestId;
+      let reqExists = exists(/databases/$(database)/documents/activation_requests/$(reqId));
+      return !reqExists
+        ? (
+            canAcquireSubLock(ex) &&
+            existsAfter(/databases/$(database)/documents/activation_requests/$(reqId)) &&
+            isNewPendingSubAfter(reqId, tenantId) &&
+            (
+              (
+                ex.subscriptionStatus in ['trialing', 'expired'] &&
+                inc.subscriptionStatus == 'pending_payment' &&
+                (!hasValidPaidSubscription(incoming()) || hasValidPaidSubscription(existing()))
+              ) ||
+              (
+                ex.subscriptionStatus == 'active' &&
+                inc.subscriptionStatus == 'active'
+              )
+            )
+          )
+        : (
+            // Monotonic legacy lock binding (T-BindLegacy): ONLY empty pointer -> existing legacy pending sub doc
+            keys.hasOnly(['pendingSubRequestId', 'updatedAt']) &&
+            pendingSubId(ex) == '' &&
+            isExistingPendingSubDoc(reqId, tenantId)
+          );
+    }
+
+    // Combined owner add-on pointer handler: T-Addon (new atomic request) OR T-BindLegacy (existing legacy pending doc)
+    function canOwnerChangeAddonPtr(tenantId, inc, ex, activeOk) {
+      let reqId = inc.pendingAddonRequestId;
+      let reqExists = exists(/databases/$(database)/documents/activation_requests/$(reqId));
+      return !reqExists
+        ? (
+            ex.subscriptionStatus == 'active' &&
+            activeOk &&
+            canAcquireAddonLock(ex) &&
+            existsAfter(/databases/$(database)/documents/activation_requests/$(reqId)) &&
+            isNewPendingAddonAfter(reqId, tenantId)
+          )
+        : (
+            // Monotonic legacy lock binding (T-BindLegacy): ONLY empty pointer -> existing legacy pending add-on doc
+            pendingAddonId(ex) == '' &&
+            isExistingPendingAddonDoc(reqId, tenantId)
+          );
+    }
+
+    function canOwnerUpdateProjectCount(tenantId, inc, ex, activeOk) {
+      let cnt = tenantProjectCount(ex);
+      let actId = inc.lastProjectActionId;
+      return activeOk &&
+        isValidId(actId) &&
+        (
+          (
+            inc.projectCount == cnt + 1 &&
+            planAllowsNewProject(ex) &&
+            !exists(/databases/$(database)/documents/tenants/$(tenantId)/projects/$(actId)) &&
+            existsAfter(/databases/$(database)/documents/tenants/$(tenantId)/projects/$(actId))
+          ) ||
+          (
+            cnt > 0 &&
+            inc.projectCount == cnt - 1 &&
+            exists(/databases/$(database)/documents/tenants/$(tenantId)/projects/$(actId)) &&
+            !existsAfter(/databases/$(database)/documents/tenants/$(tenantId)/projects/$(actId))
+          )
+        );
+    }
+
+    function canOwnerUpdateTenant(tenantId, inc, ex, keys) {
+      let activeOk = hasNonAdminTenantAccess(ex);
+      return isValidOwnerTenantFields(inc, keys) && (
+        keys.hasOnly(['workshopName', 'phone', 'displayName', 'updatedAt']) ||
+        (
+          'projectCount' in keys &&
+          keys.hasOnly(['projectCount', 'lastProjectActionId', 'updatedAt']) &&
+          canOwnerUpdateProjectCount(tenantId, inc, ex, activeOk)
+        ) ||
+        (
+          'pendingSubRequestId' in keys &&
+          keys.hasOnly(['pendingSubRequestId', 'subscriptionStatus', 'updatedAt']) &&
+          'pendingSubRequestId' in inc &&
+          isValidId(inc.pendingSubRequestId) &&
+          canOwnerChangeSubPtr(tenantId, inc, ex, keys)
+        ) ||
+        (
+          'pendingAddonRequestId' in keys &&
+          keys.hasOnly(['pendingAddonRequestId', 'updatedAt']) &&
+          'pendingAddonRequestId' in inc &&
+          isValidId(inc.pendingAddonRequestId) &&
+          canOwnerChangeAddonPtr(tenantId, inc, ex, activeOk)
+        )
+      );
+    }
+
+    function canUpdateTenant(tenantId) {
+      let isAdm = request.auth.token.email.lower() == 'xtashtoush@gmail.com';
+      let inc = request.resource.data;
+      let ex = resource.data;
+      let diff = inc.diff(ex);
+      let keys = diff.affectedKeys();
+      return (isAdm || request.auth.uid == tenantId) &&
+        diff.removedKeys().size() == 0 &&
+        inc.updatedAt == request.time &&
+        (
+          isAdm
+            ? canAdminUpdateTenant(tenantId, inc, ex, keys)
+            : canOwnerUpdateTenant(tenantId, inc, ex, keys)
+        );
     }
 
     // ==================== CONNECTION PROBE ====================
@@ -579,14 +1149,14 @@ service cloud.firestore {
         incoming().updatedBy == request.auth.uid &&
         incoming().updatedAt == request.time;
       allow update: if isAdmin() && isValidId(configId) &&
-        isValidPlatformConfig(incoming()) &&
-        incoming().updatedBy == request.auth.uid &&
-        incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'whatsappPhone', 'cliqAlias', 'cliqBankName', 'cliqHolderName',
           'trialDaysDefault', 'supportNote', 'adminAlertEmail', 'expiryWebhookUrl',
           'updatedBy', 'updatedAt'
-        ]);
+        ]) &&
+        isValidPlatformConfig(incoming()) &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().updatedAt == request.time;
       allow delete: if false;
     }
 
@@ -599,15 +1169,15 @@ service cloud.firestore {
         incoming().id == planId &&
         incoming().updatedAt == request.time;
       allow update: if isAdmin() && isValidId(planId) &&
-        isValidPlan(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'name', 'priceLabel', 'priceMonthlyJod', 'maxProjects',
           'allowExport', 'allowCustomTypes', 'maxCustomTypes', 'maxCustomFieldsPerType',
           'allowExtraTypesAddon', 'extraTypesPackSize', 'extraTypesPackPriceJod',
           'active', 'sortOrder', 'features', 'updatedAt'
-        ]);
+        ]) &&
+        isValidPlan(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().updatedAt == request.time;
       allow delete: if isOwnerAdmin() && isValidId(planId);
     }
 
@@ -626,6 +1196,9 @@ service cloud.firestore {
         !('subscriptionDays' in incoming()) &&
         !('trialExtendedAt' in incoming()) &&
         !('trialExtensionDays' in incoming()) &&
+        !('pendingSubRequestId' in incoming()) &&
+        !('pendingAddonRequestId' in incoming()) &&
+        (!('requestLocksReconciled' in incoming()) || incoming().requestLocksReconciled == true) &&
         tenantProjectCount(incoming()) == 0 &&
         tenantExtraTypesQuota(incoming()) == 0 &&
         (
@@ -648,198 +1221,9 @@ service cloud.firestore {
           )
         );
 
-      // Action-Based Update: Admin Activation (A1) vs Admin Non-Activation (A2) vs Admin Trial Extension (A3) vs Tenant Actions
-      allow update: if isVerified() && isValidId(tenantId) &&
-        isValidTenant(incoming(), existing().ownerUid) &&
-        incoming().ownerUid == existing().ownerUid &&
-        incoming().email == existing().email &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        (
-          (
-            // Branch A1: Owner Admin Subscription Activation / Renewal (STRICT SERVER TIME)
-            // Requires activatedAt == request.time, subscriptionDays in [30, 90, 365], and activeUntil == null.
-            isOwnerAdmin() &&
-            incoming().role == existing().role &&
-            incoming().subscriptionStatus == 'active' &&
-            incoming().planId != 'trial' &&
-            incoming().planId != 'owner_free' &&
-            incoming().activatedAt == request.time &&
-            isValidSubscriptionDays(incoming().subscriptionDays) &&
-            incoming().activeUntil == null &&
-            incoming().trialDays == existing().trialDays &&
-            trialExtendedAtUnchanged(incoming(), existing()) &&
-            trialExtensionDaysUnchanged(incoming(), existing()) &&
-            tenantProjectCount(incoming()) == tenantProjectCount(existing()) &&
-            (
-              tenantExtraTypesQuota(incoming()) == tenantExtraTypesQuota(existing()) ||
-              tenantExtraTypesQuota(incoming()) == 0 ||
-              adminExtraQuotaWithinCap(incoming())
-            ) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'subscriptionStatus', 'planId', 'activatedAt', 'subscriptionDays',
-              'activeUntil', 'extraCustomTypesQuota', 'adminNote', 'updatedAt'
-            ])
-          ) ||
-          (
-            // Branch A2: Owner Admin Non-Activation Operations (Suspend, Server-Verified Reactivate/Reject, Extra Quota, Profile)
-            // Strictly forbids modifying activatedAt, subscriptionDays, activeUntil, trialDays, trialExtendedAt, trialExtensionDays, or planId.
-            // All status transitions are strictly validated against authoritative server request.time.
-            isOwnerAdmin() &&
-            incoming().role == existing().role &&
-            incoming().planId == existing().planId &&
-            incoming().trialDays == existing().trialDays &&
-            activatedAtUnchanged(incoming(), existing()) &&
-            subscriptionDaysUnchanged(incoming(), existing()) &&
-            trialExtendedAtUnchanged(incoming(), existing()) &&
-            trialExtensionDaysUnchanged(incoming(), existing()) &&
-            incoming().activeUntil == existing().activeUntil &&
-            (
-              incoming().subscriptionStatus == existing().subscriptionStatus ||
-              incoming().subscriptionStatus == 'suspended' ||
-              (
-                incoming().subscriptionStatus == 'active' &&
-                existing().subscriptionStatus in ['suspended', 'pending_payment'] &&
-                hasValidPaidSubscription(existing())
-              ) ||
-              (
-                incoming().subscriptionStatus == 'trialing' &&
-                existing().subscriptionStatus in ['suspended', 'pending_payment'] &&
-                hasValidTrialAccess(existing())
-              ) ||
-              (
-                incoming().subscriptionStatus == 'expired' &&
-                existing().subscriptionStatus in ['suspended', 'pending_payment', 'trialing', 'active'] &&
-                !hasValidPaidSubscription(existing()) &&
-                !hasValidTrialAccess(existing())
-              )
-            ) &&
-            (
-              tenantExtraTypesQuota(incoming()) == tenantExtraTypesQuota(existing()) ||
-              adminExtraQuotaWithinCap(incoming())
-            ) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'workshopName', 'phone', 'displayName', 'subscriptionStatus',
-              'adminNote', 'projectCount', 'lastProjectActionId',
-              'extraCustomTypesQuota', 'updatedAt'
-            ])
-          ) ||
-          (
-            // Branch A3: Owner Admin Explicit Server-Timed Trial Extension
-            // Strictly restricted to pure non-suspended trial accounts (never paid/legacy/suspended).
-            // Preserves original trialDays (7) and pins trialExtendedAt == request.time with bounded days [3,7,14,30].
-            isOwnerAdmin() &&
-            existing().role == 'owner' &&
-            incoming().role == 'owner' &&
-            existing().planId == 'trial' &&
-            incoming().planId == 'trial' &&
-            existing().subscriptionStatus in ['trialing', 'expired', 'pending_payment'] &&
-            !('activatedAt' in existing()) &&
-            !('subscriptionDays' in existing()) &&
-            existing().activeUntil == null &&
-            !('activatedAt' in incoming()) &&
-            !('subscriptionDays' in incoming()) &&
-            incoming().activeUntil == null &&
-            incoming().subscriptionStatus == 'trialing' &&
-            incoming().trialDays == existing().trialDays &&
-            incoming().trialExtendedAt == request.time &&
-            isValidTrialExtensionDays(incoming().trialExtensionDays) &&
-            tenantProjectCount(incoming()) == tenantProjectCount(existing()) &&
-            tenantExtraTypesQuota(incoming()) == tenantExtraTypesQuota(existing()) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'subscriptionStatus', 'trialExtendedAt', 'trialExtensionDays',
-              'adminNote', 'updatedAt'
-            ])
-          ) ||
-          (
-            // Tenant profile fields only
-            isTenantOwner(tenantId) &&
-            incoming().role == existing().role &&
-            incoming().subscriptionStatus == existing().subscriptionStatus &&
-            incoming().planId == existing().planId &&
-            incoming().trialDays == existing().trialDays &&
-            activatedAtUnchanged(incoming(), existing()) &&
-            subscriptionDaysUnchanged(incoming(), existing()) &&
-            trialExtendedAtUnchanged(incoming(), existing()) &&
-            trialExtensionDaysUnchanged(incoming(), existing()) &&
-            incoming().activeUntil == existing().activeUntil &&
-            incoming().adminNote == existing().adminNote &&
-            tenantProjectCount(incoming()) == tenantProjectCount(existing()) &&
-            tenantExtraTypesQuota(incoming()) == tenantExtraTypesQuota(existing()) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'workshopName', 'phone', 'displayName', 'updatedAt'
-            ])
-          ) ||
-          (
-            // Tenant submitting CliQ payment request: only trialing/expired -> pending_payment (never grants access!)
-            isTenantOwner(tenantId) &&
-            existing().subscriptionStatus in ['trialing', 'expired'] &&
-            incoming().subscriptionStatus == 'pending_payment' &&
-            (!hasValidPaidSubscription(incoming()) || hasValidPaidSubscription(existing())) &&
-            incoming().role == existing().role &&
-            incoming().planId == existing().planId &&
-            incoming().trialDays == existing().trialDays &&
-            activatedAtUnchanged(incoming(), existing()) &&
-            subscriptionDaysUnchanged(incoming(), existing()) &&
-            trialExtendedAtUnchanged(incoming(), existing()) &&
-            trialExtensionDaysUnchanged(incoming(), existing()) &&
-            incoming().activeUntil == existing().activeUntil &&
-            incoming().adminNote == existing().adminNote &&
-            tenantProjectCount(incoming()) == tenantProjectCount(existing()) &&
-            tenantExtraTypesQuota(incoming()) == tenantExtraTypesQuota(existing()) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'subscriptionStatus', 'updatedAt'
-            ])
-          ) ||
-          (
-            // Atomic +1 projectCount increment coupled to creating a new project document in the same transaction
-            isTenantOwner(tenantId) &&
-            hasActiveTenantAccess(existing()) &&
-            planAllowsNewProject(existing()) &&
-            incoming().role == existing().role &&
-            incoming().subscriptionStatus == existing().subscriptionStatus &&
-            incoming().planId == existing().planId &&
-            incoming().trialDays == existing().trialDays &&
-            activatedAtUnchanged(incoming(), existing()) &&
-            subscriptionDaysUnchanged(incoming(), existing()) &&
-            trialExtendedAtUnchanged(incoming(), existing()) &&
-            trialExtensionDaysUnchanged(incoming(), existing()) &&
-            incoming().activeUntil == existing().activeUntil &&
-            incoming().adminNote == existing().adminNote &&
-            tenantExtraTypesQuota(incoming()) == tenantExtraTypesQuota(existing()) &&
-            incoming().projectCount == tenantProjectCount(existing()) + 1 &&
-            isValidId(incoming().lastProjectActionId) &&
-            !exists(/databases/$(database)/documents/tenants/$(tenantId)/projects/$(incoming().lastProjectActionId)) &&
-            existsAfter(/databases/$(database)/documents/tenants/$(tenantId)/projects/$(incoming().lastProjectActionId)) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'projectCount', 'lastProjectActionId', 'updatedAt'
-            ])
-          ) ||
-          (
-            // Atomic -1 projectCount decrement coupled to deleting an existing project document in the same transaction
-            isTenantOwner(tenantId) &&
-            hasActiveTenantAccess(existing()) &&
-            tenantProjectCount(existing()) > 0 &&
-            incoming().role == existing().role &&
-            incoming().subscriptionStatus == existing().subscriptionStatus &&
-            incoming().planId == existing().planId &&
-            incoming().trialDays == existing().trialDays &&
-            activatedAtUnchanged(incoming(), existing()) &&
-            subscriptionDaysUnchanged(incoming(), existing()) &&
-            trialExtendedAtUnchanged(incoming(), existing()) &&
-            trialExtensionDaysUnchanged(incoming(), existing()) &&
-            incoming().activeUntil == existing().activeUntil &&
-            incoming().adminNote == existing().adminNote &&
-            tenantExtraTypesQuota(incoming()) == tenantExtraTypesQuota(existing()) &&
-            incoming().projectCount == tenantProjectCount(existing()) - 1 &&
-            isValidId(incoming().lastProjectActionId) &&
-            exists(/databases/$(database)/documents/tenants/$(tenantId)/projects/$(incoming().lastProjectActionId)) &&
-            !existsAfter(/databases/$(database)/documents/tenants/$(tenantId)/projects/$(incoming().lastProjectActionId)) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'projectCount', 'lastProjectActionId', 'updatedAt'
-            ])
-          )
-        );
+      // Action-Based Update: single allow rule using role-scoped delta validation + short-circuit branch routing
+      allow update: if isVerified() && isValidPathId(tenantId) &&
+        canUpdateTenant(tenantId);
 
       allow delete: if isOwnerAdmin() && isValidId(tenantId);
 
@@ -865,56 +1249,19 @@ service cloud.firestore {
           isOwnerAdmin()
         );
 
-        // Master Gate: verified email + active subscription/trial + maxProjects + maxCustomTypes + maxCustomFieldsPerType + atomic counter
-        allow create: if isVerified() && isValidId(tenantId) && isValidId(projectId) &&
-          isValidProject(incoming(), tenantId) &&
-          incoming().createdAt == request.time &&
-          incoming().updatedAt == request.time &&
-          (
-            isAdmin() ||
-            (
-              isTenantOwner(tenantId) &&
-              exists(/databases/$(database)/documents/tenants/$(tenantId)) &&
-              hasActiveTenantAccess(get(/databases/$(database)/documents/tenants/$(tenantId)).data) &&
-              planAllowsNewProject(get(/databases/$(database)/documents/tenants/$(tenantId)).data) &&
-              planAllowsCustomTypes(get(/databases/$(database)/documents/tenants/$(tenantId)).data, incoming()) &&
-              planAllowsCustomFields(get(/databases/$(database)/documents/tenants/$(tenantId)).data, incoming()) &&
-              getAfter(/databases/$(database)/documents/tenants/$(tenantId)).data.projectCount ==
-                tenantProjectCount(get(/databases/$(database)/documents/tenants/$(tenantId)).data) + 1
-            )
-          );
+        // Master Gate: single-pass create (verified email + role + single plan read + single-pass utypes & custom validation)
+        allow create: if isVerified() && canCreateProject(tenantId, projectId);
 
-        allow update: if isVerified() && isValidId(tenantId) && isValidId(projectId) &&
-          isValidProject(incoming(), existing().ownerUid) &&
-          incoming().ownerUid == existing().ownerUid &&
-          incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'windowType', 'unit', 'windowCount', 'snapshot', 'updatedAt'
-          ]) &&
-          (
-            isAdmin() ||
-            (
-              isTenantOwner(tenantId) &&
-              exists(/databases/$(database)/documents/tenants/$(tenantId)) &&
-              hasActiveTenantAccess(get(/databases/$(database)/documents/tenants/$(tenantId)).data) &&
-              planAllowsCustomTypes(get(/databases/$(database)/documents/tenants/$(tenantId)).data, incoming()) &&
-              planAllowsCustomFields(get(/databases/$(database)/documents/tenants/$(tenantId)).data, incoming())
-            )
-          );
+        // Master Gate: single-pass update (verified email + role + delta check + single plan read + single-pass utypes & custom validation)
+        allow update: if isVerified() && canUpdateProject(tenantId, projectId);
 
         allow delete: if isVerified() && isValidId(tenantId) && isValidId(projectId) &&
           (
             isAdmin() ||
             (
-              isTenantOwner(tenantId) &&
+              request.auth.uid == tenantId &&
               exists(/databases/$(database)/documents/tenants/$(tenantId)) &&
-              hasActiveTenantAccess(get(/databases/$(database)/documents/tenants/$(tenantId)).data) &&
-              (
-                tenantProjectCount(get(/databases/$(database)/documents/tenants/$(tenantId)).data) == 0 ||
-                getAfter(/databases/$(database)/documents/tenants/$(tenantId)).data.projectCount ==
-                  tenantProjectCount(get(/databases/$(database)/documents/tenants/$(tenantId)).data) - 1
-              )
+              canTenantDeleteProject(tenantId)
             )
           );
       }
@@ -929,10 +1276,9 @@ service cloud.firestore {
         resource.data.ownerUid == request.auth.uid || isOwnerAdmin()
       );
 
-      // Allowed even when trial/subscription is expired for regular subscription requests.
-      // Extra-types add-on requests are strictly restricted to active tenants on the last plan!
+      // Atomic duplicate-request prevention using tenants/{uid}.pendingSubRequestId & pendingAddonRequestId.
+      // Single create rule: subscription vs extra_types_addon routed via ternary to stay well under 1000 expressions.
       allow create: if isVerified() && isValidId(requestId) &&
-        isValidActivationRequest(incoming()) &&
         incoming().ownerUid == request.auth.uid &&
         incoming().tenantId == request.auth.uid &&
         incoming().email.lower() == request.auth.token.email.lower() &&
@@ -940,52 +1286,107 @@ service cloud.firestore {
         incoming().reviewedBy == '' &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
+        isValidNewActivationRequest(incoming()) &&
         exists(/databases/$(database)/documents/tenants/$(request.auth.uid)) &&
+        existsAfter(/databases/$(database)/documents/tenants/$(request.auth.uid)) &&
         (
-          !('requestType' in incoming()) ||
-          incoming().requestType == 'subscription' ||
-          (
-            incoming().requestType == 'extra_types_addon' &&
-            get(/databases/$(database)/documents/tenants/$(request.auth.uid)).data.subscriptionStatus == 'active' &&
-            hasActiveTenantAccess(get(/databases/$(database)/documents/tenants/$(request.auth.uid)).data) &&
-            exists(/databases/$(database)/documents/plans/$(get(/databases/$(database)/documents/tenants/$(request.auth.uid)).data.planId)) &&
-            planAllowsExtraTypesAddon(get(/databases/$(database)/documents/plans/$(get(/databases/$(database)/documents/tenants/$(request.auth.uid)).data.planId)).data) &&
-            planBaseMaxCustomTypes(get(/databases/$(database)/documents/plans/$(get(/databases/$(database)/documents/tenants/$(request.auth.uid)).data.planId)).data) >= 0 &&
-            ('extraTypesCount' in incoming() && incoming().extraTypesCount is int && incoming().extraTypesCount >= 1) &&
-            (
-              planBaseMaxCustomTypes(get(/databases/$(database)/documents/plans/$(get(/databases/$(database)/documents/tenants/$(request.auth.uid)).data.planId)).data) +
-              tenantExtraTypesQuota(get(/databases/$(database)/documents/tenants/$(request.auth.uid)).data) +
-              incoming().extraTypesCount
-            ) <= 10
-          )
+          isSubscriptionRequest(incoming())
+            ? (
+                incoming().planId != 'trial' &&
+                incoming().planId != 'owner_free' &&
+                canAcquireSubLock(get(/databases/$(database)/documents/tenants/$(request.auth.uid)).data) &&
+                pendingSubId(getAfter(/databases/$(database)/documents/tenants/$(request.auth.uid)).data) == requestId &&
+                pendingAddonId(getAfter(/databases/$(database)/documents/tenants/$(request.auth.uid)).data) ==
+                  pendingAddonId(get(/databases/$(database)/documents/tenants/$(request.auth.uid)).data)
+              )
+            : (
+                isAddonRequest(incoming()) &&
+                ('extraTypesCount' in incoming() && incoming().extraTypesCount is int && incoming().extraTypesCount >= 1) &&
+                canAcquireAddonLock(get(/databases/$(database)/documents/tenants/$(request.auth.uid)).data) &&
+                pendingAddonId(getAfter(/databases/$(database)/documents/tenants/$(request.auth.uid)).data) == requestId &&
+                pendingSubId(getAfter(/databases/$(database)/documents/tenants/$(request.auth.uid)).data) ==
+                  pendingSubId(get(/databases/$(database)/documents/tenants/$(request.auth.uid)).data) &&
+                get(/databases/$(database)/documents/tenants/$(request.auth.uid)).data.subscriptionStatus == 'active' &&
+                hasActiveTenantAccess(get(/databases/$(database)/documents/tenants/$(request.auth.uid)).data) &&
+                addonPlanAllowsExtraTypes(
+                  get(/databases/$(database)/documents/tenants/$(request.auth.uid)).data,
+                  incoming().extraTypesCount
+                )
+              )
         );
 
-      // Terminal State Locking: Owner Admin can ONLY approve/reject a 'pending' request (prevents double-approval!)
+      // Terminal State Locking + Atomic Lock Release (single update rule, role + status checked first)
       allow update: if isVerified() && isValidId(requestId) &&
-        isValidActivationRequest(incoming()) &&
+        (isAdmin() || existing().ownerUid == request.auth.uid) &&
+        existing().status == 'pending' &&
         incoming().ownerUid == existing().ownerUid &&
         incoming().tenantId == existing().tenantId &&
         incoming().email == existing().email &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
+        isValidActivationRequest(incoming()) &&
         (
-          (
-            isAdmin() &&
-            existing().status == 'pending' &&
-            incoming().status in ['approved', 'rejected'] &&
-            incoming().reviewedBy == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'updatedAt'])
-          ) ||
-          (
-            existing().ownerUid == request.auth.uid &&
-            existing().status == 'pending' &&
-            incoming().status == 'pending' &&
-            incoming().reviewedBy == existing().reviewedBy &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['cliqNote', 'phone', 'planId', 'billingCycle', 'updatedAt'])
-          )
+          isAdmin()
+            ? (
+                incoming().status in ['approved', 'rejected'] &&
+                incoming().reviewedBy == request.auth.uid &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'updatedAt']) &&
+                (
+                  !exists(/databases/$(database)/documents/tenants/$(existing().tenantId)) ||
+                  (
+                    (
+                      !isSubscriptionRequest(existing()) ||
+                      pendingSubId(get(/databases/$(database)/documents/tenants/$(existing().tenantId)).data) != requestId ||
+                      pendingSubId(getAfter(/databases/$(database)/documents/tenants/$(existing().tenantId)).data) == ''
+                    ) &&
+                    (
+                      !isAddonRequest(existing()) ||
+                      pendingAddonId(get(/databases/$(database)/documents/tenants/$(existing().tenantId)).data) != requestId ||
+                      pendingAddonId(getAfter(/databases/$(database)/documents/tenants/$(existing().tenantId)).data) == ''
+                    )
+                  )
+                )
+              )
+            : (
+                existing().ownerUid == request.auth.uid &&
+                incoming().status == 'pending' &&
+                incoming().reviewedBy == existing().reviewedBy &&
+                (
+                  isSubscriptionRequest(existing())
+                    ? (
+                        isSubscriptionRequest(incoming()) &&
+                        incoming().planId != 'trial' &&
+                        incoming().planId != 'owner_free' &&
+                        (
+                          incoming().planId == existing().planId ||
+                          (
+                            exists(/databases/$(database)/documents/plans/$(incoming().planId)) &&
+                            get(/databases/$(database)/documents/plans/$(incoming().planId)).data.active == true
+                          )
+                        ) &&
+                        incoming().diff(existing()).affectedKeys().hasOnly(['cliqNote', 'phone', 'planId', 'billingCycle', 'updatedAt'])
+                      )
+                    : (
+                        isAddonRequest(existing()) &&
+                        isAddonRequest(incoming()) &&
+                        incoming().planId == existing().planId &&
+                        incoming().billingCycle == existing().billingCycle &&
+                        incoming().diff(existing()).affectedKeys().hasOnly(['cliqNote', 'phone', 'updatedAt'])
+                      )
+                )
+              )
         );
 
-      allow delete: if isOwnerAdmin() && isValidId(requestId);
+      // Strictly forbid deleting ANY pending request OR ANY request still referenced by an active tenant lock pointer!
+      allow delete: if isOwnerAdmin() && isValidId(requestId) &&
+        existing().status != 'pending' &&
+        (
+          !exists(/databases/$(database)/documents/tenants/$(existing().tenantId)) ||
+          (
+            pendingSubId(get(/databases/$(database)/documents/tenants/$(existing().tenantId)).data) != requestId &&
+            pendingAddonId(get(/databases/$(database)/documents/tenants/$(existing().tenantId)).data) != requestId
+          )
+        );
     }
 
     // ==================== IMMUTABLE AUDIT LOGS ====================

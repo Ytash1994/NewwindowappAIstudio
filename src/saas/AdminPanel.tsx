@@ -1,21 +1,28 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { User } from "firebase/auth";
 import {
+  AlertTriangle,
   BellRing,
   CheckCircle2,
   ClipboardList,
   Clock,
   Copy,
+  Download,
   ExternalLink,
+  FileCheck2,
   KeyRound,
+  Lock,
   Mail,
   MessageCircle,
+  Play,
   RefreshCw,
   RotateCcw,
   Save,
   Search,
   Settings,
   Shield,
+  ShieldCheck,
+  Square,
   UserPlus,
   Users,
   X,
@@ -47,10 +54,13 @@ import type {
 } from "./types";
 import {
   adminActivateTenant,
+  adminClearOrphanedRequestLock,
   adminCreateWorkshopAccount,
   adminExtendTrial,
   adminGrantExtraTypesQuota,
   adminReactivateTenant,
+  adminReconcileTenantRequestLocks,
+  adminResolveStalePendingPayment,
   adminReviewActivationRequest,
   adminSavePlan,
   adminSavePlatformConfig,
@@ -59,7 +69,29 @@ import {
   fetchAllActivationRequests,
   fetchAllTenants,
   fetchAuditLogs,
+  verifyTenantReconciliation,
 } from "./service";
+import {
+  MAX_MIGRATION_BATCH_SIZE,
+  MigrationOperationError,
+  buildBatchReconciliationDryRun,
+  buildMigrationInventory,
+  buildMigrationReportJson,
+  buildOrphanClearDryRunPlan,
+  buildStalePendingPaymentDryRunPlan,
+  buildTenantReconciliationPlan,
+  runSafeMigrationBatch,
+  selectRetryableFailedPlans,
+} from "./migration";
+import type {
+  LockPointerStatus,
+  MigrationBatchSummary,
+  MigrationVerificationResult,
+  TenantMigrationAuditItem,
+  TenantMigrationCategory,
+  TenantMigrationDryRunPlan,
+  TenantMigrationExecutionResult,
+} from "./migration";
 
 interface AdminPanelProps {
   adminUser: User;
@@ -72,7 +104,7 @@ interface AdminPanelProps {
   onToast: (msg: string, ms?: number) => void;
 }
 
-type AdminTab = "tenants" | "requests" | "alerts" | "settings" | "audit";
+type AdminTab = "tenants" | "requests" | "migration" | "alerts" | "settings" | "audit";
 
 export function AdminPanel({
   adminUser,
@@ -117,6 +149,41 @@ export function AdminPanel({
   // مسودات الإعدادات
   const [cfgDraft, setCfgDraft] = useState<PlatformConfig>(config);
   const [plansDraft, setPlansDraft] = useState<SubscriptionPlan[]>(plans);
+
+  // حالة تسوية الحسابات القديمة (Legacy Tenant Migration Readiness)
+  const [migFilter, setMigFilter] = useState<
+    | "all"
+    | "safe_reconcile"
+    | "manual_review_blocked"
+    | "needs_orphan_clear_only"
+    | "orphaned"
+    | "duplicates"
+    | "pending_payment"
+    | "already_clean"
+  >("all");
+  const [migSearchQ, setMigSearchQ] = useState("");
+  const [migPage, setMigPage] = useState(1);
+  const [selectedMigIds, setSelectedMigIds] = useState<string[]>([]);
+  const [migResultsByTenant, setMigResultsByTenant] = useState<
+    Record<string, TenantMigrationExecutionResult>
+  >({});
+  const [migVerifyByTenant, setMigVerifyByTenant] = useState<
+    Record<string, MigrationVerificationResult>
+  >({});
+  const [migBatchHistory, setMigBatchHistory] = useState<MigrationBatchSummary[]>([]);
+  const [migRunning, setMigRunning] = useState(false);
+  const [migStopRequested, setMigStopRequested] = useState(false);
+  const [migProgress, setMigProgress] = useState<{ done: number; total: number } | null>(null);
+  const stopBatchRef = useRef(false);
+
+  const [dryRunModal, setDryRunModal] = useState<{
+    mode: "single" | "batch" | "retry";
+    title: string;
+    plans: TenantMigrationDryRunPlan[];
+    blockedNotes: string[];
+  } | null>(null);
+  const [dryRunConfirmed, setDryRunConfirmed] = useState(false);
+  const [dryRunNote, setDryRunNote] = useState("");
 
   useEffect(() => {
     setCfgDraft(config);
@@ -246,6 +313,391 @@ export function AdminPanel({
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);
   }, [tenants, plans]);
+
+  // تقرير جرد قرائي نقي (Read-Only) لجاهزية تسوية الحسابات القديمة (محسوب محلياً من البيانات المحمّلة دون قراءات Firestore إضافية)
+  const migrationInventory = useMemo(
+    () => buildMigrationInventory(tenants, requests),
+    [tenants, requests]
+  );
+
+  const migrationAttentionCount =
+    migrationInventory.summary.safeReconcileCount +
+    migrationInventory.summary.needsOrphanClearOnlyCount +
+    migrationInventory.summary.manualReviewBlockedCount;
+
+  const filteredMigrationItems = useMemo(() => {
+    const q = migSearchQ.trim().toLowerCase();
+    return migrationInventory.items.filter((item) => {
+      if (migFilter === "safe_reconcile" && item.category !== "safe_reconcile") return false;
+      if (migFilter === "manual_review_blocked" && item.category !== "manual_review_blocked") {
+        return false;
+      }
+      if (migFilter === "needs_orphan_clear_only" && item.category !== "needs_orphan_clear_only") {
+        return false;
+      }
+      if (migFilter === "orphaned" && !item.hasOrphanSub && !item.hasOrphanAddon) return false;
+      if (migFilter === "duplicates" && !item.hasDuplicateSub && !item.hasDuplicateAddon) {
+        return false;
+      }
+      if (migFilter === "pending_payment" && item.pendingPaymentIssue === "none") return false;
+      if (migFilter === "already_clean" && item.category !== "already_clean") return false;
+      if (!q) return true;
+      return (
+        item.tenant.email.toLowerCase().includes(q) ||
+        item.tenant.workshopName.toLowerCase().includes(q) ||
+        item.tenant.phone.toLowerCase().includes(q) ||
+        item.tenantId.toLowerCase().includes(q)
+      );
+    });
+  }, [migrationInventory.items, migFilter, migSearchQ]);
+
+  const MIG_PAGE_SIZE = 25;
+  const migTotalPages = Math.max(1, Math.ceil(filteredMigrationItems.length / MIG_PAGE_SIZE));
+  const safeMigPage = Math.min(migPage, migTotalPages);
+  const pagedMigrationItems = useMemo(() => {
+    const start = (safeMigPage - 1) * MIG_PAGE_SIZE;
+    return filteredMigrationItems.slice(start, start + MIG_PAGE_SIZE);
+  }, [filteredMigrationItems, safeMigPage]);
+
+  // إزالة أي حساب محدد لم يعد safe_reconcile بعد التحديث
+  useEffect(() => {
+    setSelectedMigIds((prev) =>
+      prev.filter((id) => migrationInventory.byTenantId[id]?.category === "safe_reconcile")
+    );
+  }, [migrationInventory]);
+
+  const lastMigrationBatch = migBatchHistory[0] || null;
+
+  const lastBatchRetryInfo = useMemo(() => {
+    if (!lastMigrationBatch) return null;
+    return selectRetryableFailedPlans(lastMigrationBatch.results, migrationInventory);
+  }, [lastMigrationBatch, migrationInventory]);
+
+  const openDryRunModal = (
+    mode: "single" | "batch" | "retry",
+    title: string,
+    plansToPreview: TenantMigrationDryRunPlan[],
+    blockedNotes: string[] = []
+  ) => {
+    setDryRunConfirmed(false);
+    setDryRunNote("");
+    setDryRunModal({ mode, title, plans: plansToPreview, blockedNotes });
+  };
+
+  const toggleSelectMigTenant = (item: TenantMigrationAuditItem) => {
+    if (item.category !== "safe_reconcile") {
+      onToast("يُمنع تحديد حساب محجوب أو غير جاهز للتسوية الآمنة داخل الدفعات.", 3600);
+      return;
+    }
+    setSelectedMigIds((prev) => {
+      if (prev.includes(item.tenantId)) {
+        return prev.filter((id) => id !== item.tenantId);
+      }
+      if (prev.length >= MAX_MIGRATION_BATCH_SIZE) {
+        onToast(`الحد الأقصى للدفعة الواحدة هو ${MAX_MIGRATION_BATCH_SIZE} حسابات فقط.`, 3400);
+        return prev;
+      }
+      return [...prev, item.tenantId];
+    });
+  };
+
+  const handleSelectFirstReadyBatch = () => {
+    const readyIds = filteredMigrationItems
+      .filter((it) => it.category === "safe_reconcile")
+      .slice(0, MAX_MIGRATION_BATCH_SIZE)
+      .map((it) => it.tenantId);
+    if (!readyIds.length) {
+      onToast("لا توجد حسابات جاهزة للتسوية الآمنة ضمن التصفية الحالية.", 3200);
+      return;
+    }
+    setSelectedMigIds(readyIds);
+    onToast(`تم تحديد ${readyIds.length} حساباً جاهزاً للتسوية الآمنة (الحد الأقصى ${MAX_MIGRATION_BATCH_SIZE}).`);
+  };
+
+  const handlePreviewSelectedBatch = () => {
+    if (!selectedMigIds.length) {
+      onToast("حدّد حساباً واحداً على الأقل من الحسابات الجاهزة للتسوية الآمنة.", 3200);
+      return;
+    }
+    const items = selectedMigIds
+      .map((id) => migrationInventory.byTenantId[id])
+      .filter((it): it is TenantMigrationAuditItem => Boolean(it));
+    const batchDryRun = buildBatchReconciliationDryRun(items);
+    if (batchDryRun.exceededLimit) {
+      onToast(`تجاوزت الدفعة الحد الأقصى (${MAX_MIGRATION_BATCH_SIZE} حسابات).`, 3600);
+      return;
+    }
+    if (batchDryRun.blockedPlans.length > 0) {
+      onToast("تم رفض الدفعة لوجود حساب محجوب للمراجعة اليدوية (manual_review_blocked).", 4000);
+      return;
+    }
+    if (!batchDryRun.actionablePlans.length) {
+      onToast("لا توجد تغييرات مطلوبة للحسابات المحددة.", 3200);
+      return;
+    }
+    openDryRunModal(
+      "batch",
+      `معاينة تنفيذ دفعة تسوية آمنة (${batchDryRun.actionablePlans.length} من أصل ${MAX_MIGRATION_BATCH_SIZE} كحد أقصى)`,
+      batchDryRun.actionablePlans
+    );
+  };
+
+  const handlePreviewRetryFailedOnly = () => {
+    if (!lastBatchRetryInfo) {
+      onToast("لا توجد دفعة سابقة لإعادة محاولة الفاشل منها.", 3200);
+      return;
+    }
+    const blockedNotes = lastBatchRetryInfo.blockedFromRetry.map(
+      (b) => `${b.workshopName} (${b.email}): غير قابل لإعادة المحاولة الآمنة [${b.errorCode || "BLOCKED"}] — ${b.message}`
+    );
+    if (!lastBatchRetryInfo.retryPlans.length) {
+      onToast(
+        blockedNotes.length
+          ? "لا توجد عمليات فاشلة قابلة لإعادة المحاولة الآمنة (الأخطاء المسجلة محمية ضد التكرار أو المساس بمؤشر حي)."
+          : "لا توجد حسابات فاشلة في آخر دفعة.",
+        4400
+      );
+      return;
+    }
+    openDryRunModal(
+      "retry",
+      `معاينة إعادة محاولة الحسابات الفاشلة فقط (${lastBatchRetryInfo.retryPlans.length} حساب) — دون إعادة succeeded أو skipped`,
+      lastBatchRetryInfo.retryPlans.slice(0, MAX_MIGRATION_BATCH_SIZE),
+      blockedNotes
+    );
+  };
+
+  const handleVerifySingleTenant = async (item: TenantMigrationAuditItem) => {
+    setBusyId(`verify_${item.tenantId}`);
+    try {
+      const prevRes = migResultsByTenant[item.tenantId];
+      const v = await verifyTenantReconciliation(item.tenantId, {
+        auditLogId: prevRes?.auditLogId ?? null,
+        requireReconciled: item.isReconciled || prevRes?.actionType === "reconcile",
+      });
+      setMigVerifyByTenant((prev) => ({ ...prev, [item.tenantId]: v }));
+      onToast(
+        v.verified
+          ? `تم التحقق البعدي من ${item.tenant.workshopName || item.tenant.email}: الحالة متسقة ونظيفة ✓`
+          : `التحقق البعدي أظهر ${v.remainingIssues.length} ملاحظة بحاجة لمتابعة.`,
+        4000
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      onToast(msg || "تعذر تنفيذ التحقق البعدي حالياً", 3800);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const isPlanAllowedInModal = (
+    mode: "single" | "batch" | "retry",
+    plan: TenantMigrationDryRunPlan
+  ): boolean => {
+    if (!plan.canExecute || plan.actionType === "blocked") return false;
+    // يسمح بمعالجة سبب الحظر (pending_payment عالقة) كإجراء فردي صريح فقط بعد Dry Run وتأكيد إداري،
+    // ويُمنع منعاً باتاً دخول أي حساب manual_review_blocked في التسوية أو الدفعات أو إعادة المحاولة.
+    if (plan.category === "manual_review_blocked") {
+      return mode === "single" && plan.actionType === "resolve_stale_pending_payment";
+    }
+    return true;
+  };
+
+  const executeOneMigrationPlan = async (
+    plan: TenantMigrationDryRunPlan,
+    adminNoteText: string
+  ): Promise<TenantMigrationExecutionResult> => {
+    if (plan.actionType === "blocked" || !plan.canExecute) {
+      throw new MigrationOperationError(
+        "MANUAL_REVIEW_BLOCKED",
+        "الحساب محجوب للمراجعة اليدوية وممنوع من التنفيذ.",
+        false
+      );
+    }
+    if (plan.actionType === "resolve_stale_pending_payment") {
+      return adminResolveStalePendingPayment(adminUser, plan.tenantId, {
+        note: adminNoteText || "معالجة حالة pending_payment عالقة بلا طلب معلّق حي بعد التأكيد الإداري",
+      });
+    }
+    if (plan.category === "manual_review_blocked") {
+      throw new MigrationOperationError(
+        "MANUAL_REVIEW_BLOCKED",
+        "الحساب محجوب للمراجعة اليدوية وممنوع من التسوية أو الدفعات قبل معالجة سبب الحظر.",
+        false
+      );
+    }
+    if (plan.actionType === "reconcile") {
+      return adminReconcileTenantRequestLocks(adminUser, plan.tenantId, {
+        bindSubRequestId: plan.targetSubRequestId,
+        bindAddonRequestId: plan.targetAddonRequestId,
+        note: adminNoteText || "تسوية أقفال طلبات التفعيل القديمة بعد المعاينة والتأكيد الإداري",
+        expectedDryRun: {
+          expectedCurrentSubPtr: plan.expectedCurrentSubPtr,
+          expectedCurrentAddonPtr: plan.expectedCurrentAddonPtr,
+          expectedPendingSubIds: plan.expectedPendingSubIds,
+          expectedPendingAddonIds: plan.expectedPendingAddonIds,
+        },
+      });
+    }
+    if (plan.actionType === "clear_orphan_sub" || plan.actionType === "clear_orphan_addon") {
+      return adminClearOrphanedRequestLock(
+        adminUser,
+        plan.tenantId,
+        plan.actionType === "clear_orphan_addon" ? "extra_types_addon" : "subscription",
+        adminNoteText || "تحرير مؤشر طلب يتيم/منتهٍ بعد المعاينة والتأكيد الإداري"
+      );
+    }
+    throw new MigrationOperationError("STALE_DRY_RUN_PLAN", "خطة غير قابلة للتنفيذ.", false);
+  };
+
+  const handleConfirmDryRunExecution = async () => {
+    if (!dryRunModal || !dryRunConfirmed || migRunning) return;
+    const modalMode = dryRunModal.mode;
+    const executablePlans = dryRunModal.plans.filter((p) => isPlanAllowedInModal(modalMode, p));
+    if (!executablePlans.length) {
+      onToast("لا توجد خطط قابلة للتنفيذ الآمن.", 3200);
+      return;
+    }
+    if (executablePlans.length > MAX_MIGRATION_BATCH_SIZE) {
+      onToast(`الحد الأقصى للدفعة هو ${MAX_MIGRATION_BATCH_SIZE} حسابات فقط.`, 3600);
+      return;
+    }
+
+    const noteToUse = dryRunNote.trim();
+    const isSingle = modalMode === "single" && executablePlans.length === 1;
+    const isSingleRemediation =
+      isSingle && executablePlans[0].actionType === "resolve_stale_pending_payment";
+    setDryRunModal(null);
+    setDryRunConfirmed(false);
+    stopBatchRef.current = false;
+    setMigStopRequested(false);
+    setMigRunning(true);
+    setMigProgress({ done: 0, total: executablePlans.length });
+
+    try {
+      if (isSingleRemediation) {
+        const onlyPlan = executablePlans[0];
+        const res = await executeOneMigrationPlan(onlyPlan, noteToUse);
+        setMigProgress({ done: 1, total: 1 });
+        setMigResultsByTenant((prev) => ({ ...prev, [res.tenantId]: res }));
+        if (res.verification) {
+          setMigVerifyByTenant((prev) => ({
+            ...prev,
+            [res.tenantId]: res.verification as MigrationVerificationResult,
+          }));
+        }
+        auditLoadedRef.current = false;
+        await loadCoreData();
+        onToast(
+          res.status === "succeeded"
+            ? `تمت معالجة حالة pending_payment العالقة (${res.workshopName}) ✓ — راجع النتيجة ثم نفّذ التسوية (A4) بعد المراجعة المستقلة.`
+            : res.message,
+          5000
+        );
+        return;
+      }
+
+      const summary = await runSafeMigrationBatch({
+        plans: executablePlans,
+        executeOne: (plan) => executeOneMigrationPlan(plan, noteToUse),
+        shouldStop: () => stopBatchRef.current,
+        onProgress: (res, idx, total) => {
+          setMigProgress({ done: idx + 1, total });
+          setMigResultsByTenant((prev) => ({ ...prev, [res.tenantId]: res }));
+          if (res.verification) {
+            setMigVerifyByTenant((prev) => ({
+              ...prev,
+              [res.tenantId]: res.verification as MigrationVerificationResult,
+            }));
+          }
+        },
+      });
+
+      setMigBatchHistory((prev) => [summary, ...prev].slice(0, 20));
+      setSelectedMigIds([]);
+      auditLoadedRef.current = false;
+      await loadCoreData();
+
+      if (isSingle) {
+        const only = summary.results[0];
+        if (only?.status === "succeeded") {
+          onToast(`تمت العملية والتحقق البعدي بنجاح (${only.workshopName}) ✓`, 4000);
+        } else if (only?.status === "skipped") {
+          onToast(`تم تخطي الحساب (${only.workshopName}): ${only.message}`, 4000);
+        } else {
+          onToast(only?.message || "تعذر تنفيذ العملية على الحساب", 4500);
+        }
+      } else {
+        onToast(
+          `اكتملت الدفعة: نجح ${summary.succeededCount} · تخطي ${summary.skippedCount} · فشل ${summary.failedCount}${
+            summary.stoppedCount > 0 ? ` · متوقف ${summary.stoppedCount}` : ""
+          }`,
+          5000
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      onToast(msg || "تعذر تنفيذ دفعة التسوية", 4500);
+    } finally {
+      setMigRunning(false);
+      setMigStopRequested(false);
+      stopBatchRef.current = false;
+      setMigProgress(null);
+    }
+  };
+
+  const handleRequestStopBatch = () => {
+    if (!migRunning) return;
+    stopBatchRef.current = true;
+    setMigStopRequested(true);
+    onToast("تم طلب إيقاف الدفعة: ستكتمل المعاملة الجارية بأمان ولن يبدأ أي حساب جديد.", 4200);
+  };
+
+  const handleExportMigrationReportJson = () => {
+    try {
+      const jsonText = buildMigrationReportJson(migrationInventory, {
+        batchHistory: migBatchHistory,
+        latestResultsByTenant: migResultsByTenant,
+      });
+      const blob = new Blob([jsonText], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `shubbaki-legacy-migration-report-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      onToast("تم تصدير تقرير الجرد ونتائج التسوية بصيغة JSON ✓");
+    } catch {
+      onToast("تعذر تصدير ملف التقرير بصيغة JSON");
+    }
+  };
+
+  const lockStatusLabelAr = (st: LockPointerStatus): string => {
+    const map: Record<LockPointerStatus, string> = {
+      empty_clean: "فارغ ونظيف",
+      missing_pointer: "مؤشر مفقود (طلب معلّق غير مربوط)",
+      valid_live: "مؤشر حي وسليم",
+      orphaned_missing_doc: "مؤشر يتيم (المستند غير موجود)",
+      orphaned_terminal: "مؤشر منتهٍ (الطلب موافق/مرفوض)",
+      orphaned_mismatch: "مؤشر غير متطابق (مستأجر/نوع)",
+    };
+    return map[st];
+  };
+
+  const categoryLabelAr = (cat: TenantMigrationCategory): { label: string; cls: string } => {
+    switch (cat) {
+      case "already_clean":
+        return { label: "مسوّى ونظيف", cls: "st-active" };
+      case "safe_reconcile":
+        return { label: "جاهز للتسوية الآمنة", cls: "st-trialing" };
+      case "needs_orphan_clear_only":
+        return { label: "يحتاج تحرير مؤشر يتيم فقط", cls: "st-pending_payment" };
+      case "manual_review_blocked":
+        return { label: "محجوب للمراجعة اليدوية", cls: "st-suspended" };
+    }
+  };
 
   const filteredTenants = useMemo(() => {
     const q = searchQ.trim().toLowerCase();
@@ -489,6 +941,9 @@ export function AdminPanel({
       update_platform_config: "تحديث إعدادات كليك وواتساب",
       send_password_reset: "إرسال رابط تعيين كلمة مرور",
       create_workshop_manual: "إنشاء حساب ورشة يدوياً",
+      reconcile_request_locks: "تسوية أقفال طلبات التفعيل القديمة",
+      clear_orphaned_request_lock: "تحرير مؤشر طلب يتيم/منتهٍ",
+      resolve_stale_pending_payment: "معالجة حالة pending_payment عالقة",
     };
     return map[action] || action;
   };
@@ -530,6 +985,10 @@ export function AdminPanel({
           <button type="button" className={tab === "requests" ? "on" : ""} onClick={() => setTab("requests")}>
             <MessageCircle className="ico-xs" aria-hidden="true" />
             <span>طلبات كليك {stats.pendingReqs > 0 ? `(${stats.pendingReqs})` : ""}</span>
+          </button>
+          <button type="button" className={tab === "migration" ? "on" : ""} onClick={() => setTab("migration")}>
+            <ShieldCheck className="ico-xs" aria-hidden="true" />
+            <span>تسوية الحسابات {migrationAttentionCount > 0 ? `(${migrationAttentionCount})` : ""}</span>
           </button>
           <button type="button" className={tab === "alerts" ? "on" : ""} onClick={() => setTab("alerts")}>
             <BellRing className="ico-xs" aria-hidden="true" />
@@ -579,6 +1038,35 @@ export function AdminPanel({
           {/* 1. الورش والاشتراكات */}
           {tab === "tenants" && (
             <>
+              {migrationAttentionCount > 0 && (
+                <div
+                  className="saas-section"
+                  style={{ borderColor: "rgba(37, 99, 235, 0.45)", marginBottom: 12 }}
+                >
+                  <div className="saas-tenant-top">
+                    <div>
+                      <h3 style={{ marginBottom: 4 }}>
+                        جاهزية تسوية الحسابات القديمة ({migrationInventory.summary.unreconciledCount} غير مسوّى ·{" "}
+                        {migrationInventory.summary.manualReviewBlockedCount} محجوب للمراجعة اليدوية)
+                      </h3>
+                      <p className="rtip" style={{ margin: 0 }}>
+                        تقرير جرد قرائي فقط — لا يتم تعديل أي حساب تلقائياً. جاهز للتسوية الآمنة:{" "}
+                        <b>{migrationInventory.summary.safeReconcileCount}</b> · مؤشرات يتيمة فقط:{" "}
+                        <b>{migrationInventory.summary.needsOrphanClearOnlyCount}</b>.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn sm p"
+                      onClick={() => setTab("migration")}
+                    >
+                      <ShieldCheck className="ico-xs" aria-hidden="true" />
+                      <span>فتح تبويب تسوية الحسابات</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {legacyQuotaReview.length > 0 && (
                 <div className="saas-section" style={{ borderColor: "rgba(245, 158, 11, 0.45)", marginBottom: 12 }}>
                   <h3>
@@ -724,7 +1212,7 @@ export function AdminPanel({
                         className="btn sm"
                         style={{ marginTop: 6 }}
                         onClick={() => {
-                          const txt = `بيانات الدخول لحاسبة القياسات (${createdCreds.name}):\nالبريد: ${createdCreds.email}\nكلمة المرور: ${createdCreds.password}\nملاحظة: يرجى توثيق البريد الإلكتروني من الرسالة المرسلة قبل الاستخدام.`;
+                          const txt = `بيانات الدخول لتطبيق شُبَّاكِي (${createdCreds.name}):\nالبريد: ${createdCreds.email}\nكلمة المرور: ${createdCreds.password}\nملاحظة: يرجى توثيق البريد الإلكتروني من الرسالة المرسلة قبل الاستخدام.`;
                           navigator.clipboard?.writeText(txt);
                           onToast("تم نسخ بيانات الدخول ✓");
                         }}
@@ -912,7 +1400,7 @@ export function AdminPanel({
                 const planName = plans.find((p) => p.id === req.planId)?.name || req.planId;
                 const waReply = req.phone
                   ? `https://wa.me/${normalizeJordanWhatsApp(req.phone)}?text=${encodeURIComponent(
-                      `مرحباً ${req.workshopName}، تم تأكيد حوالة كليك وتفعيل اشتراكك في حاسبة القياسات (${planName}) بنجاح.`
+                      `مرحباً ${req.workshopName}، تم تأكيد حوالة كليك وتفعيل اشتراكك في شُبَّاكِي (${planName}) بنجاح.`
                     )}`
                   : null;
 
@@ -1046,7 +1534,7 @@ export function AdminPanel({
                   ? `https://wa.me/${normalizeJordanWhatsApp(t.phone)}?text=${encodeURIComponent(
                       `مرحباً ${t.workshopName || ""}، نذكّرك بأنه متبقي أقل من يومين (${ev.remainingLabel}) على انتهاء ${
                         isTrial ? "فترتك التجريبية" : "اشتراكك"
-                      } في حاسبة القياسات. للتفعيل أو التجديد عبر كليك تواصل معنا الآن.`
+                      } في شُبَّاكِي. للتفعيل أو التجديد عبر كليك تواصل معنا الآن.`
                     )}`
                   : null;
 
@@ -1402,7 +1890,680 @@ export function AdminPanel({
               )}
             </div>
           )}
+          {/* 2.5 تسوية الحسابات القديمة (Legacy Tenant Migration Readiness) */}
+          {tab === "migration" && (
+            <div className="saas-admin-list">
+              <div className="saas-note-banner">
+                <b>تقرير جرد قرائي (Read-Only) وإدارة تسوية الحسابات القديمة:</b>{" "}
+                يُفحص كل حساب محلياً أولاً، ولا يُسمح بأي كتابة إلا بعد معاينة التغييرات (Dry Run) وتأكيد إداري صريح.
+                يتم إعادة قراءة الحساب وطلباته داخل معاملة Firestore ذرية مع تسجيل تلقائي في <b>audit_logs</b> وتحقق بعدي،
+                مع منع استبدال أي مؤشر حي ومنع دخول الحسابات المحجوبة (<code>manual_review_blocked</code>) إلى الدفعات.
+              </div>
+
+              {/* مؤشرات الجرد القرائي الشامل */}
+              <div className="saas-kpi-grid">
+                <div className="saas-kpi">
+                  <small>إجمالي الحسابات</small>
+                  <b>{migrationInventory.summary.totalTenants}</b>
+                </div>
+                <div className="saas-kpi warn">
+                  <small>غير مسوّى (Legacy)</small>
+                  <b>{migrationInventory.summary.unreconciledCount}</b>
+                </div>
+                <div className="saas-kpi ok">
+                  <small>مسوّى ونظيف</small>
+                  <b>{migrationInventory.summary.alreadyCleanCount}</b>
+                </div>
+                <div className="saas-kpi pri">
+                  <small>جاهز للتسوية الآمنة</small>
+                  <b>{migrationInventory.summary.safeReconcileCount}</b>
+                </div>
+                <div className="saas-kpi bad">
+                  <small>محجوب للمراجعة</small>
+                  <b>{migrationInventory.summary.manualReviewBlockedCount}</b>
+                </div>
+                <div className="saas-kpi">
+                  <small>طلبات اشتراك معلّقة</small>
+                  <b>{migrationInventory.summary.pendingSubRequestCount}</b>
+                </div>
+                <div className="saas-kpi">
+                  <small>طلبات إضافات معلّقة</small>
+                  <b>{migrationInventory.summary.pendingAddonRequestCount}</b>
+                </div>
+                <div className="saas-kpi warn">
+                  <small>مؤشرات مفقودة</small>
+                  <b>{migrationInventory.summary.missingPointerTenantsCount}</b>
+                </div>
+                <div className="saas-kpi warn">
+                  <small>مؤشرات يتيمة</small>
+                  <b>{migrationInventory.summary.orphanedPointerTenantsCount}</b>
+                </div>
+                <div className="saas-kpi bad">
+                  <small>حسابات بطلبات مكررة</small>
+                  <b>{migrationInventory.summary.duplicatePendingTenantsCount}</b>
+                </div>
+                <div className="saas-kpi bad">
+                  <small>pending_payment للمعالجة</small>
+                  <b>{migrationInventory.summary.pendingPaymentAttentionCount}</b>
+                </div>
+              </div>
+
+              {/* شريط التحكم بالدفعات الصغيرة (حد أقصى 10) والتصدير */}
+              <div className="saas-section">
+                <div className="saas-tenant-top" style={{ gap: 8, flexWrap: "wrap" }}>
+                  <div>
+                    <h3 style={{ marginBottom: 4 }}>
+                      تنفيذ الدفعات الصغيرة الآمنة (الحد الأقصى {MAX_MIGRATION_BATCH_SIZE} حسابات في الدفعة)
+                    </h3>
+                    <p className="rtip" style={{ margin: 0 }}>
+                      المحدد حالياً: <b>{selectedMigIds.length}</b> / {MAX_MIGRATION_BATCH_SIZE} (حسابات{" "}
+                      <code>safe_reconcile</code> فقط).
+                    </p>
+                  </div>
+                  <div className="saas-tenant-acts" style={{ marginTop: 0 }}>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={migRunning}
+                      onClick={handleSelectFirstReadyBatch}
+                    >
+                      تحديد حتى {MAX_MIGRATION_BATCH_SIZE} جاهزة
+                    </button>
+                    {selectedMigIds.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={migRunning}
+                        onClick={() => setSelectedMigIds([])}
+                      >
+                        مسح التحديد
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn sm p"
+                      disabled={migRunning || selectedMigIds.length === 0}
+                      onClick={handlePreviewSelectedBatch}
+                    >
+                      <Play className="ico-xs" aria-hidden="true" />
+                      <span>معاينة تنفيذ الدفعة (Dry Run) ({selectedMigIds.length})</span>
+                    </button>
+                    {migRunning && (
+                      <button
+                        type="button"
+                        className="btn sm r"
+                        disabled={migStopRequested}
+                        onClick={handleRequestStopBatch}
+                      >
+                        <Square className="ico-xs" aria-hidden="true" />
+                        <span>
+                          {migStopRequested
+                            ? "جارٍ الإيقاف بعد انتهاء المعاملة الحالية..."
+                            : "إيقاف الدفعة"}
+                        </span>
+                      </button>
+                    )}
+                    {lastMigrationBatch && lastMigrationBatch.failedCount > 0 && (
+                      <button
+                        type="button"
+                        className="btn sm w"
+                        disabled={migRunning}
+                        onClick={handlePreviewRetryFailedOnly}
+                      >
+                        <RotateCcw className="ico-xs" aria-hidden="true" />
+                        <span>
+                          إعادة محاولة الفاشل فقط (
+                          {lastBatchRetryInfo ? lastBatchRetryInfo.retryPlans.length : 0})
+                        </span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn sm g"
+                      disabled={migRunning}
+                      onClick={handleExportMigrationReportJson}
+                    >
+                      <Download className="ico-xs" aria-hidden="true" />
+                      <span>تصدير التقرير JSON</span>
+                    </button>
+                  </div>
+                </div>
+
+                {migProgress && (
+                  <div className="saas-ok-box" style={{ marginTop: 10 }}>
+                    <b>
+                      جارٍ تنفيذ التسوية بالتسلسل: {migProgress.done} / {migProgress.total}
+                    </b>
+                    {migStopRequested && (
+                      <span> — تم طلب الإيقاف؛ ستنتهي المعاملة قيد التنفيذ ولن يبدأ الحساب التالي.</span>
+                    )}
+                  </div>
+                )}
+
+                {lastMigrationBatch && (
+                  <div
+                    className="saas-note-banner"
+                    style={{ marginTop: 10, marginBottom: 0 }}
+                  >
+                    <b>ملخص آخر دفعة ({lastMigrationBatch.batchId}):</b>{" "}
+                    نجح (<code>succeeded</code>): <b>{lastMigrationBatch.succeededCount}</b> · تخطي (
+                    <code>skipped</code>): <b>{lastMigrationBatch.skippedCount}</b> · فشل (
+                    <code>failed</code>): <b>{lastMigrationBatch.failedCount}</b>
+                    {lastMigrationBatch.stoppedCount > 0 && (
+                      <>
+                        {" "}
+                        · متوقف (<code>stopped</code>): <b>{lastMigrationBatch.stoppedCount}</b>
+                      </>
+                    )}
+                    {lastMigrationBatch.stoppedByAdmin && " — أُوقفت بواسطة الإدارة قبل بدء الحسابات المتبقية."}
+                  </div>
+                )}
+              </div>
+
+              {/* البحث والتصفية المحلية (بدون قراءات إضافية) */}
+              <div className="saas-filter-bar">
+                <div className="saas-search-box">
+                  <Search className="ico-xs" aria-hidden="true" />
+                  <input
+                    value={migSearchQ}
+                    placeholder="ابحث بالاسم أو البريد أو الهاتف أو المعرّف..."
+                    onChange={(e) => {
+                      setMigSearchQ(e.target.value);
+                      setMigPage(1);
+                    }}
+                  />
+                </div>
+                <div className="saas-filter-pills">
+                  {(
+                    [
+                      ["all", `الكل (${migrationInventory.items.length})`],
+                      ["safe_reconcile", `جاهز للتسوية (${migrationInventory.summary.safeReconcileCount})`],
+                      [
+                        "manual_review_blocked",
+                        `محجوب (${migrationInventory.summary.manualReviewBlockedCount})`,
+                      ],
+                      [
+                        "needs_orphan_clear_only",
+                        `مؤشر يتيم فقط (${migrationInventory.summary.needsOrphanClearOnlyCount})`,
+                      ],
+                      ["orphaned", `كل اليتيمة (${migrationInventory.summary.orphanedPointerTenantsCount})`],
+                      ["duplicates", `مكررة (${migrationInventory.summary.duplicatePendingTenantsCount})`],
+                      [
+                        "pending_payment",
+                        `pending_payment (${migrationInventory.summary.pendingPaymentAttentionCount})`,
+                      ],
+                      ["already_clean", `نظيف (${migrationInventory.summary.alreadyCleanCount})`],
+                    ] as const
+                  ).map(([k, lbl]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      className={migFilter === k ? "on" : ""}
+                      onClick={() => {
+                        setMigFilter(k);
+                        setMigPage(1);
+                      }}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* بطاقات الحسابات */}
+              {pagedMigrationItems.map((item) => {
+                const catMeta = categoryLabelAr(item.category);
+                const isSelected = selectedMigIds.includes(item.tenantId);
+                const latestRes = migResultsByTenant[item.tenantId];
+                const latestVerify = migVerifyByTenant[item.tenantId] || latestRes?.verification || null;
+                const isVerifying = busyId === `verify_${item.tenantId}`;
+
+                return (
+                  <div key={item.tenantId} className="saas-tenant-card">
+                    <div className="saas-tenant-top">
+                      <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
+                        {item.category === "safe_reconcile" ? (
+                          <input
+                            type="checkbox"
+                            aria-label={`تحديد ${item.tenant.workshopName || item.tenant.email} ضمن الدفعة`}
+                            checked={isSelected}
+                            disabled={migRunning}
+                            style={{ marginTop: 4 }}
+                            onChange={() => toggleSelectMigTenant(item)}
+                          />
+                        ) : (
+                          <Lock
+                            className="ico-xs"
+                            aria-hidden="true"
+                            style={{ marginTop: 4, opacity: 0.45 }}
+                          />
+                        )}
+                        <div>
+                          <b>{item.tenant.workshopName || item.tenant.displayName || "ورشة"}</b>
+                          <div className="saas-tenant-sub">
+                            <span>{item.tenant.email}</span>
+                            <span> · </span>
+                            <span dir="ltr">{item.tenantId}</span>
+                          </div>
+                        </div>
+                      </div>
+                      <span className={`saas-status-tag ${catMeta.cls}`}>{catMeta.label}</span>
+                    </div>
+
+                    <div className="saas-tenant-meta">
+                      <span>
+                        حالة الاشتراك: <b>{item.tenant.subscriptionStatus}</b>
+                      </span>
+                      <span>
+                        requestLocksReconciled:{" "}
+                        <b dir="ltr">{item.isReconciled ? "true" : "false / غير مضبوط"}</b>
+                      </span>
+                      <span>
+                        مؤشر الاشتراك: <b>{lockStatusLabelAr(item.subLockStatus)}</b>
+                        {item.currentSubPtr && <span dir="ltr"> ({item.currentSubPtr})</span>}
+                      </span>
+                      <span>
+                        مؤشر الإضافات: <b>{lockStatusLabelAr(item.addonLockStatus)}</b>
+                        {item.currentAddonPtr && <span dir="ltr"> ({item.currentAddonPtr})</span>}
+                      </span>
+                      <span>
+                        طلبات اشتراك pending: <b>{item.pendingSubRequests.length}</b>
+                      </span>
+                      <span>
+                        طلبات إضافات pending: <b>{item.pendingAddonRequests.length}</b>
+                      </span>
+                    </div>
+
+                    {item.blockedReasons.length > 0 && (
+                      <div
+                        className="saas-note-banner"
+                        style={{
+                          borderColor: "rgba(220, 38, 38, 0.45)",
+                          background: "rgba(220, 38, 38, 0.06)",
+                          marginTop: 6,
+                        }}
+                      >
+                        <b style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          <AlertTriangle className="ico-xs" aria-hidden="true" />
+                          سبب الحجب (manual_review_blocked — ممنوع من الدفعات والتنفيذ المباشر):
+                        </b>{" "}
+                        {item.blockedReasons.join(" | ")}
+                      </div>
+                    )}
+
+                    {item.issues.length > 0 && item.blockedReasons.length === 0 && (
+                      <div className="saas-note-banner" style={{ marginTop: 6 }}>
+                        <b>الملاحظات المكتشفة:</b> {item.issues.join(" · ")}
+                      </div>
+                    )}
+
+                    {latestRes && (
+                      <div
+                        className={latestRes.status === "succeeded" ? "saas-ok-box" : "saas-note-banner"}
+                        style={{ marginTop: 6 }}
+                      >
+                        <div>
+                          <b>آخر تنفيذ:</b>{" "}
+                          <span dir="ltr">[{latestRes.status}]</span> — {latestRes.message}
+                          {latestRes.auditLogId && (
+                            <span dir="ltr"> · auditLogId: {latestRes.auditLogId}</span>
+                          )}
+                          {latestRes.errorCode && (
+                            <span dir="ltr">
+                              {" "}
+                              · code: {latestRes.errorCode} (
+                              {latestRes.retryable ? "قابل لإعادة المحاولة" : "محمي ضد إعادة المحاولة"})
+                            </span>
+                          )}
+                        </div>
+                        {(latestRes.beforeState || latestRes.afterState) && (
+                          <div style={{ fontSize: "0.78rem", opacity: 0.85, marginTop: 4 }} dir="ltr">
+                            {latestRes.beforeState ? `قبل: ${latestRes.beforeState}` : ""}
+                            {latestRes.beforeState && latestRes.afterState ? "  →  " : ""}
+                            {latestRes.afterState ? `بعد: ${latestRes.afterState}` : ""}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {latestVerify && (
+                      <div
+                        className={latestVerify.verified ? "saas-ok-box" : "saas-note-banner"}
+                        style={{ marginTop: 6 }}
+                      >
+                        <b style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          <FileCheck2 className="ico-xs" aria-hidden="true" />
+                          نتيجة التحقق البعدي ({latestVerify.verified ? "متسق ✓" : "توجد ملاحظات"}):
+                        </b>{" "}
+                        reconciled=<b dir="ltr">{String(latestVerify.reconciled)}</b> · subPtr=
+                        <b dir="ltr">{latestVerify.pendingSubRequestId || "فارغ"}</b> · addonPtr=
+                        <b dir="ltr">{latestVerify.pendingAddonRequestId || "فارغ"}</b>
+                        {latestVerify.auditLogId && (
+                          <>
+                            {" "}
+                            · سجل التدقيق:{" "}
+                            <b>{latestVerify.auditLogExists ? "موجود وموثّق ✓" : "غير موجود"}</b>
+                          </>
+                        )}
+                        {latestVerify.remainingIssues.length > 0 && (
+                          <div style={{ marginTop: 4 }}>
+                            {latestVerify.remainingIssues.join(" · ")}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="saas-tenant-acts">
+                      {item.canSafeReconcile && (
+                        <button
+                          type="button"
+                          className="btn sm p"
+                          disabled={migRunning}
+                          onClick={() => {
+                            const plan = buildTenantReconciliationPlan(item);
+                            if (!plan.canExecute) {
+                              onToast("لا توجد تغييرات قابلة للتنفيذ لهذا الحساب.");
+                              return;
+                            }
+                            openDryRunModal(
+                              "single",
+                              `معاينة تسوية حساب واحد (Dry Run) — ${plan.workshopName}`,
+                              [plan]
+                            );
+                          }}
+                        >
+                          <ShieldCheck className="ico-xs" aria-hidden="true" />
+                          <span>معاينة التسوية (Dry Run)</span>
+                        </button>
+                      )}
+
+                      {!item.canSafeReconcile && item.canClearOrphanSub && (
+                        <button
+                          type="button"
+                          className="btn sm w"
+                          disabled={migRunning}
+                          onClick={() => {
+                            const plan = buildOrphanClearDryRunPlan(item, "subscription");
+                            if (!plan.canExecute) {
+                              onToast(plan.blockedReasons.join(" | ") || "تعذر بناء معاينة تحرير المؤشر.");
+                              return;
+                            }
+                            openDryRunModal(
+                              "single",
+                              `معاينة تحرير مؤشر الاشتراك اليتيم (Dry Run) — ${plan.workshopName}`,
+                              [plan]
+                            );
+                          }}
+                        >
+                          <span>معاينة تحرير مؤشر الاشتراك اليتيم (Dry Run)</span>
+                        </button>
+                      )}
+
+                      {!item.canSafeReconcile && item.canClearOrphanAddon && (
+                        <button
+                          type="button"
+                          className="btn sm w"
+                          disabled={migRunning}
+                          onClick={() => {
+                            const plan = buildOrphanClearDryRunPlan(item, "extra_types_addon");
+                            if (!plan.canExecute) {
+                              onToast(plan.blockedReasons.join(" | ") || "تعذر بناء معاينة تحرير المؤشر.");
+                              return;
+                            }
+                            openDryRunModal(
+                              "single",
+                              `معاينة تحرير مؤشر الإضافات اليتيم (Dry Run) — ${plan.workshopName}`,
+                              [plan]
+                            );
+                          }}
+                        >
+                          <span>معاينة تحرير مؤشر الإضافات اليتيم (Dry Run)</span>
+                        </button>
+                      )}
+
+                      {item.canResolveStalePendingPayment && (
+                        <button
+                          type="button"
+                          className="btn sm r"
+                          disabled={migRunning}
+                          onClick={() => {
+                            const plan = buildStalePendingPaymentDryRunPlan(item);
+                            if (!plan.canExecute) {
+                              onToast(plan.blockedReasons.join(" | ") || "تعذر معالجة الحالة.");
+                              return;
+                            }
+                            openDryRunModal(
+                              "single",
+                              `معاينة معالجة pending_payment العالقة (Dry Run) — ${plan.workshopName}`,
+                              [plan]
+                            );
+                          }}
+                        >
+                          <span>معاينة معالجة pending_payment العالقة (Dry Run)</span>
+                        </button>
+                      )}
+
+                      {(item.hasDuplicateSub || item.hasDuplicateAddon) && (
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={migRunning}
+                          onClick={() => setTab("requests")}
+                        >
+                          <MessageCircle className="ico-xs" aria-hidden="true" />
+                          <span>مراجعة الطلبات المكررة في تبويب كليك</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        className="btn sm g"
+                        disabled={migRunning || isVerifying}
+                        onClick={() => void handleVerifySingleTenant(item)}
+                      >
+                        <FileCheck2 className="ico-xs" aria-hidden="true" />
+                        <span>{isVerifying ? "جارٍ التحقق..." : "تحقق من النتيجة"}</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {!pagedMigrationItems.length && (
+                <p className="saas-empty">
+                  {loading ? "جارٍ تحميل تقرير الجرد..." : "لا توجد حسابات مطابقة للتصفية الحالية."}
+                </p>
+              )}
+
+              {migTotalPages > 1 && (
+                <div
+                  className="saas-tenant-acts"
+                  style={{ justifyContent: "center", alignItems: "center", marginTop: 8 }}
+                >
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={safeMigPage <= 1}
+                    onClick={() => setMigPage((p) => Math.max(1, p - 1))}
+                  >
+                    السابق
+                  </button>
+                  <span>
+                    صفحة <b>{safeMigPage}</b> من <b>{migTotalPages}</b> (إجمالي{" "}
+                    {filteredMigrationItems.length} حساب)
+                  </span>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={safeMigPage >= migTotalPages}
+                    onClick={() => setMigPage((p) => Math.min(migTotalPages, p + 1))}
+                  >
+                    التالي
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
+
+        {/* نافذة المعاينة الإلزامية قبل التنفيذ (Dry Run) والتأكيد الإداري الصريح */}
+        {dryRunModal && (
+          <div
+            className="saas-modal-backdrop"
+            style={{ zIndex: 135 }}
+            onClick={() => {
+              if (!migRunning) setDryRunModal(null);
+            }}
+          >
+            <div
+              className="saas-sub-card"
+              style={{ maxWidth: 680, width: "100%", maxHeight: "88vh", overflowY: "auto" }}
+              dir="rtl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="saas-sub-head">
+                <div className="saas-sub-title">
+                  <ShieldCheck className="ico" aria-hidden="true" />
+                  <div>
+                    <h2>{dryRunModal.title}</h2>
+                    <p>
+                      معاينة إلزامية قبل التنفيذ (Dry Run) — لن تُكتب أي بيانات إلا بعد التأكيد الإداري الصريح.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="saas-close-btn"
+                  aria-label="إغلاق"
+                  disabled={migRunning}
+                  onClick={() => setDryRunModal(null)}
+                >
+                  <X className="ico-sm" aria-hidden="true" />
+                </button>
+              </div>
+
+              {dryRunModal.blockedNotes.length > 0 && (
+                <div
+                  className="saas-note-banner"
+                  style={{
+                    borderColor: "rgba(220, 38, 38, 0.45)",
+                    background: "rgba(220, 38, 38, 0.06)",
+                  }}
+                >
+                  <b>حسابات مُستبعدة تلقائياً من إعادة المحاولة لحماية المؤشرات ومنع عدم الاتساق:</b>
+                  <ul style={{ margin: "6px 0 0", paddingInlineStart: 18 }}>
+                    {dryRunModal.blockedNotes.map((bn, idx) => (
+                      <li key={idx}>{bn}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              <div className="saas-note-banner">
+                <b>ضوابط التنفيذ المفعّلة:</b> إعادة قراءة وفحص الحساب وطلباته داخل Firestore Transaction قبل
+                أي كتابة، منع استبدال أي مؤشر حي، تسجيل ذري في <b>audit_logs</b> (<code>beforeState</code> /{" "}
+                <code>afterState</code> / <code>auditLogId</code>)، وتحقق بعدي تلقائي لكل حساب.
+              </div>
+
+              <div className="saas-admin-list" style={{ gap: 8 }}>
+                {dryRunModal.plans.map((plan) => (
+                  <div key={plan.tenantId} className="saas-tenant-card" style={{ padding: "10px 12px" }}>
+                    <div className="saas-tenant-top">
+                      <div>
+                        <b>{plan.workshopName}</b>
+                        <div className="saas-tenant-sub">
+                          <span>{plan.email}</span> · <span dir="ltr">{plan.tenantId}</span>
+                        </div>
+                      </div>
+                      <span className="saas-status-tag st-trialing" dir="ltr">
+                        {plan.actionType} · Branch {plan.expectedRuleBranch}
+                      </span>
+                    </div>
+                    <div style={{ marginTop: 8, fontSize: "0.86rem" }}>
+                      {plan.changes.map((ch) => (
+                        <div
+                          key={ch.field}
+                          style={{
+                            padding: "4px 0",
+                            borderBottom: "1px dashed rgba(148,163,184,0.25)",
+                          }}
+                        >
+                          <b dir="ltr">{ch.field}</b>:{" "}
+                          <span dir="ltr">{ch.before}</span> →{" "}
+                          <b dir="ltr" style={{ color: ch.changed ? "#2563eb" : "inherit" }}>
+                            {ch.after}
+                          </b>
+                          <div style={{ fontSize: "0.78rem", opacity: 0.8 }}>{ch.reason}</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="saas-section" style={{ marginTop: 12 }}>
+                <label className="saas-note-input">
+                  <span>ملاحظة إدارية تُسجَّل في سجل التدقيق (اختياري)</span>
+                  <input
+                    value={dryRunNote}
+                    maxLength={500}
+                    placeholder="مثال: تسوية الدفعة الأولى للحسابات القديمة بعد المراجعة"
+                    onChange={(e) => setDryRunNote(e.target.value)}
+                  />
+                </label>
+
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "flex-start",
+                    gap: 8,
+                    marginTop: 10,
+                    cursor: "pointer",
+                    fontWeight: 600,
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={dryRunConfirmed}
+                    onChange={(e) => setDryRunConfirmed(e.target.checked)}
+                    style={{ marginTop: 3 }}
+                  />
+                  <span>
+                    أؤكد بصفتي المالك/الإدارة أنني راجعت معاينة التغييرات أعلاه بالكامل (
+                    {dryRunModal.plans.length} حساب) وأوافق صراحةً على تنفيذها ذرياً وتسجيلها في{" "}
+                    <b>audit_logs</b>.
+                  </span>
+                </label>
+
+                <div className="saas-tenant-acts" style={{ marginTop: 12 }}>
+                  <button
+                    type="button"
+                    className="btn sm g"
+                    disabled={
+                      !dryRunConfirmed ||
+                      migRunning ||
+                      dryRunModal.plans.length === 0 ||
+                      dryRunModal.plans.length > MAX_MIGRATION_BATCH_SIZE ||
+                      dryRunModal.plans.some((p) => !isPlanAllowedInModal(dryRunModal.mode, p))
+                    }
+                    onClick={() => void handleConfirmDryRunExecution()}
+                  >
+                    <CheckCircle2 className="ico-xs" aria-hidden="true" />
+                    <span>تأكيد وتنفيذ العملية الآن ({dryRunModal.plans.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={migRunning}
+                    onClick={() => setDryRunModal(null)}
+                  >
+                    إلغاء
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* نافذة إعادة تعيين كلمة المرور */}
         {resetTarget && (
