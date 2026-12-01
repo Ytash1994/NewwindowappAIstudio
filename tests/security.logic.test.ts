@@ -1347,7 +1347,7 @@ runTest("جاهزية تسوية الحسابات القديمة (Legacy Migrati
   assert.equal(vBad.verified, false);
   assert.ok(vBad.remainingIssues.length >= 2);
 
-  // فحص قابلية إعادة المحاولة: أخطاء الأمان والمؤشرات الحية محظورة من الإعادة!
+  // فحص قابلية إعادة المحاولة: أخطاء الأمان والمؤشرات الحية وVERIFICATION_MISMATCH محظورة من الإعادة!
   for (const nonRetryCode of [
     "MANUAL_REVIEW_BLOCKED",
     "DUPLICATE_PENDING_REQUESTS",
@@ -1357,10 +1357,67 @@ runTest("جاهزية تسوية الحسابات القديمة (Legacy Migrati
     "INVALID_TARGET_REQUEST",
     "PERMISSION_DENIED",
     "BATCH_LIMIT_EXCEEDED",
+    "VERIFICATION_MISMATCH",
   ] as const) {
     assert.equal(isRetryableMigrationErrorCode(nonRetryCode), false, `${nonRetryCode} يجب أن يكون غير قابل للإعادة`);
+    const forcedErr = new MigrationOperationError(nonRetryCode, "test", true);
+    assert.equal(forcedErr.retryable, false, `MigrationOperationError يجب أن يفرض fail-closed على ${nonRetryCode}`);
   }
   assert.equal(isRetryableMigrationErrorCode("TRANSACTION_FAILED"), true);
+
+  // اختبار سلوكي: مستند قديم تالف يختلف فيه tenantId عن ownerUid -> يحجب التسوية وتحرير المؤشر ومعالجة pending_payment ويفشل التحقق البعدي
+  const tCorrupt = makeTenant({
+    ownerUid: "t_corrupt",
+    email: "corrupt@w.jo",
+    pendingSubRequestId: "ghost_ptr_corrupt",
+    requestLocksReconciled: false,
+  });
+  const rCorrupt = mkReq({
+    id: "req_corrupt_mismatch",
+    tenantId: "t_corrupt",
+    ownerUid: "different_owner_uid",
+    email: "corrupt@w.jo",
+  });
+  const corruptAudit = analyzeTenantMigration(tCorrupt, [rCorrupt]);
+  assert.equal(corruptAudit.category, "manual_review_blocked");
+  assert.equal(corruptAudit.hasCorruptedPendingReq, true);
+  assert.equal(buildTenantReconciliationPlan(corruptAudit).canExecute, false);
+  assert.equal(buildOrphanClearDryRunPlan(corruptAudit, "subscription").canExecute, false);
+  assert.equal(
+    verifyReconciledTenantSnapshot(
+      makeTenant({ ownerUid: "t_corrupt", requestLocksReconciled: true }),
+      [rCorrupt],
+      { auditLogId: "log_c", auditLogExists: true }
+    ).verified,
+    false
+  );
+
+  // اختبار سلوكي: manual_review_blocked (طلبات مكررة + مؤشر يتيم) محجوب في buildOrphanClearDryRunPlan
+  const tDupOrphan = makeTenant({
+    ownerUid: "t_dup_orphan",
+    email: "duporph@w.jo",
+    pendingSubRequestId: "ghost_dup_ptr",
+    requestLocksReconciled: false,
+  });
+  const dupOrphanAudit = analyzeTenantMigration(tDupOrphan, [
+    mkReq({ id: "r_do_1", tenantId: "t_dup_orphan", ownerUid: "t_dup_orphan" }),
+    mkReq({ id: "r_do_2", tenantId: "t_dup_orphan", ownerUid: "t_dup_orphan" }),
+  ]);
+  assert.equal(dupOrphanAudit.category, "manual_review_blocked");
+  assert.equal(buildOrphanClearDryRunPlan(dupOrphanAudit, "subscription").canExecute, false);
+
+  // اختبار سلوكي: حساب مسوّى لديه مؤشر يتيم + طلب pending حي غير مربوط -> ممنوع تفريغ المؤشر
+  const tRecOrphanLive = makeTenant({
+    ownerUid: "t_rec_orphan_live",
+    email: "recorph@w.jo",
+    pendingSubRequestId: "ghost_rec_ptr",
+    requestLocksReconciled: true,
+  });
+  const recOrphanLiveAudit = analyzeTenantMigration(tRecOrphanLive, [
+    mkReq({ id: "r_unlinked_live", tenantId: "t_rec_orphan_live", ownerUid: "t_rec_orphan_live" }),
+  ]);
+  assert.equal(recOrphanLiveAudit.canClearOrphanSub, false);
+  assert.equal(buildOrphanClearDryRunPlan(recOrphanLiveAudit, "subscription").canExecute, false);
 
   // تصدير JSON
   const jsonStr = buildMigrationReportJson(inv);
@@ -1370,7 +1427,7 @@ runTest("جاهزية تسوية الحسابات القديمة (Legacy Migrati
   assert.equal(parsed.summary.totalTenants, 8);
   assert.equal(parsed.items.length, 8);
 
-  // التحقق الثابت من واجهة AdminPanel.tsx و service.ts لضوابط الأمان وSpark
+  // التحقق من واجهة AdminPanel.tsx وخلو service.ts من تجاوزات الاختبار العامة
   const adminPanelText = fs.readFileSync(path.resolve("src/saas/AdminPanel.tsx"), "utf8");
   assert.ok(adminPanelText.includes('"migration"'), "يجب وجود تبويب تسوية الحسابات في AdminPanel");
   assert.ok(adminPanelText.includes("dryRunConfirmed"), "يجب وجود تأكيد إداري صريح قبل التنفيذ");
@@ -1383,8 +1440,8 @@ runTest("جاهزية تسوية الحسابات القديمة (Legacy Migrati
   const serviceText = fs.readFileSync(path.resolve("src/saas/service.ts"), "utf8");
   assert.ok(serviceText.includes("export async function verifyTenantReconciliationWithDb"));
   assert.ok(serviceText.includes("export async function adminResolveStalePendingPaymentWithDb"));
-  assert.ok(serviceText.includes("LIVE_POINTER_PROTECTED"));
-  assert.ok(serviceText.includes("DUPLICATE_PENDING_REQUESTS"));
+  assert.equal(serviceText.includes("skipPostVerify"), false, "يجب إزالة skipPostVerify بالكامل من واجهات الخدمة");
+  assert.equal(serviceText.includes("beforeCommitHook"), false, "يجب إزالة beforeCommitHook من واجهات الخدمة العامة");
 });
 
 async function runAsyncMigrationTests() {
@@ -1539,8 +1596,142 @@ async function runAsyncMigrationTests() {
   );
   assert.equal(retrySelection.preservedResults.length, 3); // m_ok, m_skip, m_blocked
 
+  // 4) استبعاد VERIFICATION_MISMATCH من إعادة المحاولة + حفظ نوع العملية الأصلية (clear_orphan_sub/addon وresolve_stale_pending_payment دون تحويل إلى A4)
+  const retryActionInv = buildMigrationInventory(
+    [
+      makeTenant({
+        ownerUid: "rt_orphan_sub",
+        email: "rt_os@w.jo",
+        requestLocksReconciled: true,
+        pendingSubRequestId: "ghost_sub_1",
+      }),
+      makeTenant({
+        ownerUid: "rt_orphan_addon",
+        email: "rt_oa@w.jo",
+        requestLocksReconciled: true,
+        pendingAddonRequestId: "ghost_addon_1",
+      }),
+      makeTenant({
+        ownerUid: "rt_stale_pp",
+        email: "rt_pp@w.jo",
+        subscriptionStatus: "pending_payment",
+        requestLocksReconciled: false,
+      }),
+      makeTenant({
+        ownerUid: "rt_verify_mismatch",
+        email: "rt_vm@w.jo",
+        requestLocksReconciled: false,
+      }),
+    ],
+    []
+  );
+  const prevMixedActions = [
+    {
+      tenantId: "rt_orphan_sub",
+      workshopName: "ورشة 1",
+      email: "rt_os@w.jo",
+      status: "failed" as const,
+      actionType: "clear_orphan_sub" as const,
+      auditLogId: null,
+      beforeState: "",
+      afterState: "",
+      message: "فشل مؤقت",
+      errorCode: "TRANSACTION_FAILED" as const,
+      retryable: true,
+      verification: null,
+      executedAtIso: new Date().toISOString(),
+    },
+    {
+      tenantId: "rt_orphan_addon",
+      workshopName: "ورشة 2",
+      email: "rt_oa@w.jo",
+      status: "failed" as const,
+      actionType: "clear_orphan_addon" as const,
+      auditLogId: null,
+      beforeState: "",
+      afterState: "",
+      message: "فشل مؤقت",
+      errorCode: "TRANSACTION_FAILED" as const,
+      retryable: true,
+      verification: null,
+      executedAtIso: new Date().toISOString(),
+    },
+    {
+      tenantId: "rt_stale_pp",
+      workshopName: "ورشة 3",
+      email: "rt_pp@w.jo",
+      status: "failed" as const,
+      actionType: "resolve_stale_pending_payment" as const,
+      auditLogId: null,
+      beforeState: "",
+      afterState: "",
+      message: "فشل مؤقت",
+      errorCode: "TRANSACTION_FAILED" as const,
+      retryable: true,
+      verification: null,
+      executedAtIso: new Date().toISOString(),
+    },
+    {
+      tenantId: "rt_verify_mismatch",
+      workshopName: "ورشة 4",
+      email: "rt_vm@w.jo",
+      status: "failed" as const,
+      actionType: "reconcile" as const,
+      auditLogId: "log_already_committed",
+      beforeState: "{}",
+      afterState: "{}",
+      message: "فشل التحقق البعدي بعد الاعتماد",
+      errorCode: "VERIFICATION_MISMATCH" as const,
+      retryable: true, // حتى لو مُرّر true، يجب استبعاده!
+      verification: null,
+      executedAtIso: new Date().toISOString(),
+    },
+  ];
+  const retryActionPick = selectRetryableFailedPlans(prevMixedActions, retryActionInv);
+  assert.equal(retryActionPick.retryPlans.length, 3);
+  assert.equal(retryActionPick.retryPlans[0].actionType, "clear_orphan_sub");
+  assert.equal(retryActionPick.retryPlans[0].expectedRuleBranch, "A2");
+  assert.equal(retryActionPick.retryPlans[1].actionType, "clear_orphan_addon");
+  assert.equal(retryActionPick.retryPlans[1].expectedRuleBranch, "A2");
+  assert.equal(retryActionPick.retryPlans[2].actionType, "resolve_stale_pending_payment");
+  assert.equal(retryActionPick.retryPlans[2].expectedRuleBranch, "A2");
+  assert.deepEqual(
+    retryActionPick.blockedFromRetry.map((r) => r.tenantId),
+    ["rt_verify_mismatch"],
+    "VERIFICATION_MISMATCH يجب استبعاده نهائياً من إعادة المحاولة"
+  );
+
+  // 5) رفض أكثر من 10 خطط داخل selectRetryableFailedPlans نفسها برمز BATCH_LIMIT_EXCEEDED
+  const elevenTenants = Array.from({ length: 11 }, (_, i) =>
+    makeTenant({ ownerUid: `rt_cap_${i}`, email: `rt_cap_${i}@w.jo`, requestLocksReconciled: false })
+  );
+  const elevenInv = buildMigrationInventory(elevenTenants, []);
+  const elevenFailedResults = elevenTenants.map((t) => ({
+    tenantId: t.ownerUid,
+    workshopName: t.workshopName,
+    email: t.email,
+    status: "failed" as const,
+    actionType: "reconcile" as const,
+    auditLogId: null,
+    beforeState: "",
+    afterState: "",
+    message: "فشل مؤقت",
+    errorCode: "TRANSACTION_FAILED" as const,
+    retryable: true,
+    verification: null,
+    executedAtIso: new Date().toISOString(),
+  }));
+  let retryCapErr: unknown = null;
+  try {
+    selectRetryableFailedPlans(elevenFailedResults, elevenInv);
+  } catch (e) {
+    retryCapErr = e;
+  }
+  assert.ok(retryCapErr instanceof MigrationOperationError);
+  assert.equal(retryCapErr.code, "BATCH_LIMIT_EXCEEDED");
+
   passed++;
-  console.log("✓ اختبارات منفّذ الدفعات الآمن (حد 10، إيقاف الدفعة، منع manual_review_blocked، إعادة محاولة الفاشل فقط)");
+  console.log("✓ اختبارات منفّذ الدفعات الآمن (حد 10، إيقاف الدفعة، منع manual_review_blocked، إعادة محاولة الفاشل فقط، حفظ actionType، استبعاد VERIFICATION_MISMATCH)");
   console.log(`\nاكتملت جميع اختبارات الأمان والاشتراكات وخطة Spark بنجاح (${passed}/${passed}).`);
 }
 

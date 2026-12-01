@@ -32,10 +32,12 @@ import {
   type Firestore,
 } from "firebase/firestore";
 import {
+  __setMigrationTestHooksForNodeTestsOnly,
   adminClearOrphanedRequestLockWithDb,
   adminReconcileTenantRequestLocksWithDb,
   adminResolveStalePendingPaymentWithDb,
   adminReviewActivationRequestWithDb,
+  fetchTenantActivationRequestsWithDb,
   verifyTenantReconciliationWithDb,
 } from "../src/saas/service";
 import {
@@ -43,6 +45,7 @@ import {
   MigrationOperationError,
   buildBatchReconciliationDryRun,
   buildMigrationInventory,
+  buildOrphanClearDryRunPlan,
   buildTenantReconciliationPlan,
   runSafeMigrationBatch,
   selectRetryableFailedPlans,
@@ -2507,7 +2510,7 @@ async function main() {
     // 22. منع تكرار طلبات التفعيل والاشتراك وحزم الأنواع الإضافية وتسوية البيانات القديمة ومنع القفل الدائم (جميع السيناريوهات)
     await runCase("منع تكرار طلبات التفعيل والتجديد والإضافات ذرياً + بوابة تسوية البيانات القديمة + منع القفل الدائم + fallback (اختبارات قواعد فعلية)", async () => {
       const nowMs = Date.now();
-      const adminActor = { uid: OWNER_UID, email: OWNER_EMAIL };
+      const adminActor = { uid: OWNER_UID, email: OWNER_EMAIL, emailVerified: true };
       const adminDb = asDb(
         testEnv.authenticatedContext(OWNER_UID, {
           email: OWNER_EMAIL,
@@ -3457,7 +3460,7 @@ async function main() {
     // 23. اختبارات جاهزية انتقال وتسوية الحسابات القديمة (Legacy Tenant Migration Readiness) الشاملة ضد محاكي Firestore الحقيقي
     await runCase("جاهزية تسوية الحسابات القديمة (Legacy Migration Readiness): جميع السيناريوهات الـ15 + الذرية + الدفعات 10 + الإيقاف + إعادة الفاشل فقط", async () => {
       const nowMs = Date.now();
-      const adminActor = { uid: OWNER_UID, email: OWNER_EMAIL };
+      const adminActor = { uid: OWNER_UID, email: OWNER_EMAIL, emailVerified: true };
       const adminDb = asDb(
         testEnv.authenticatedContext(OWNER_UID, {
           email: OWNER_EMAIL,
@@ -4025,14 +4028,21 @@ async function main() {
 
       // [سيناريو 8 و13] فشل منتصف التنفيذ -> تراجع ذري كامل (صفر تعديل جزئي وصفر سجل audit_logs يتيم) ثم نجاح الإعادة النظيفة
       let midFailErr: unknown = null;
+      process.env.SHUBBAKI_MIGRATION_TEST_HOOKS = "1";
       try {
-        await adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "mig_mid_fail", {
-          beforeCommitHook: () => {
-            throw new Error("Simulated mid-transaction abort");
+        __setMigrationTestHooksForNodeTestsOnly({
+          beforeCommit: (op, tid) => {
+            if (op === "reconcile" && tid === "mig_mid_fail") {
+              throw new Error("Simulated mid-transaction abort");
+            }
           },
         });
+        await adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "mig_mid_fail");
       } catch (e) {
         midFailErr = e;
+      } finally {
+        __setMigrationTestHooksForNodeTestsOnly(null);
+        delete process.env.SHUBBAKI_MIGRATION_TEST_HOOKS;
       }
       if (!(midFailErr instanceof MigrationOperationError) || midFailErr.code !== "TRANSACTION_FAILED" || !midFailErr.retryable) {
         throw new Error("يجب رمي TRANSACTION_FAILED قابل للإعادة عند فشل منتصف المعاملة");
@@ -4082,7 +4092,7 @@ async function main() {
         throw new Error(`فشلت دفعة الـ10 حسابات: ${JSON.stringify(batch10Res)}`);
       }
       for (let i = 0; i < 10; i++) {
-        const v = await verifyTenantReconciliationWithDb(adminDb, `mig_b_${i}`, {
+        const v = await verifyTenantReconciliationWithDb(adminDb, adminActor, `mig_b_${i}`, {
           auditLogId: batch10Res.results[i].auditLogId,
           requireReconciled: true,
         });
@@ -4140,22 +4150,30 @@ async function main() {
         },
       ];
 
-      const rfBatch1 = await assertSucceeds(
-        runSafeMigrationBatch({
-          plans: rfInitialPlans,
-          executeOne: (plan) =>
-            adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, plan.tenantId, {
-              bindSubRequestId: plan.targetSubRequestId,
-              beforeCommitHook:
-                plan.tenantId === "mig_rf_transient" && injectTransientOnce
-                  ? () => {
-                      injectTransientOnce = false;
-                      throw new Error("Transient failure during batch 1");
-                    }
-                  : undefined,
-            }),
-        })
-      );
+      let rfBatch1;
+      process.env.SHUBBAKI_MIGRATION_TEST_HOOKS = "1";
+      try {
+        __setMigrationTestHooksForNodeTestsOnly({
+          beforeCommit: (op, tid) => {
+            if (op === "reconcile" && tid === "mig_rf_transient" && injectTransientOnce) {
+              injectTransientOnce = false;
+              throw new Error("Transient failure during batch 1");
+            }
+          },
+        });
+        rfBatch1 = await assertSucceeds(
+          runSafeMigrationBatch({
+            plans: rfInitialPlans,
+            executeOne: (plan) =>
+              adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, plan.tenantId, {
+                bindSubRequestId: plan.targetSubRequestId,
+              }),
+          })
+        );
+      } finally {
+        __setMigrationTestHooksForNodeTestsOnly(null);
+        delete process.env.SHUBBAKI_MIGRATION_TEST_HOOKS;
+      }
       if (rfBatch1.succeededCount !== 1 || rfBatch1.skippedCount !== 1 || rfBatch1.failedCount !== 2) {
         throw new Error(`نتيجة الدفعة الأولى لاختبار إعادة الفاشل غير متوقعة: ${JSON.stringify(rfBatch1)}`);
       }
@@ -4192,6 +4210,830 @@ async function main() {
       // التأكد أن mig_rf_ok لم يُعَد تنفيذه (سجل تدقيق واحد فقط) وأن mig_rf_skip له 0 سجلات تدقيق
       if ((await countAuditLogsForTenant("mig_rf_ok")) !== 1 || (await countAuditLogsForTenant("mig_rf_skip")) !== 0) {
         throw new Error("تمت إعادة تنفيذ حساب succeeded أو skipped بشكل غير مسموح به!");
+      }
+    });
+
+    // 24. اختبارات إغلاق نتائج المراجعة الأمنية المستقلة (15 سيناريو سلوكي إلزامي ضد محاكي Firestore الحقيقي)
+    await runCase("إغلاق نتائج المراجعة الأمنية المستقلة (15 سيناريو سلوكي: صلاحيات الخدمة، manual_review_blocked، VERIFICATION_MISMATCH، السباق، التالف، STALE_DRY_RUN، active/trialing)", async () => {
+      const nowMs = Date.now();
+      const adminActor = { uid: OWNER_UID, email: OWNER_EMAIL, emailVerified: true };
+      const unverifiedAdminActor = { uid: OWNER_UID, email: OWNER_EMAIL, emailVerified: false };
+      const regularUserActor = { uid: "sec_regular_u", email: "sec_regular@w.jo", emailVerified: true };
+
+      const adminDb = asDb(
+        testEnv.authenticatedContext(OWNER_UID, { email: OWNER_EMAIL, email_verified: true })
+      );
+      const unverifiedAdminDb = asDb(
+        testEnv.authenticatedContext(OWNER_UID, { email: OWNER_EMAIL, email_verified: false })
+      );
+      const regularUserDb = asDb(
+        testEnv.authenticatedContext("sec_regular_u", { email: "sec_regular@w.jo", email_verified: true })
+      );
+
+      const mkReq = (id: string, uid: string, email: string, overrides: Record<string, unknown> = {}) => ({
+        tenantId: uid,
+        ownerUid: uid,
+        email,
+        workshopName: `ورشة ${uid}`,
+        phone: "0790000001",
+        planId: "pro",
+        billingCycle: "monthly",
+        cliqNote: `حوالة ${id}`,
+        status: "pending",
+        reviewedBy: "",
+        createdAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+        updatedAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+        ...overrides,
+      });
+
+      const countLogs = async (tid: string): Promise<number> => {
+        const snap = await getDocs(
+          query(collection(adminDb, "audit_logs"), where("targetTenantId", "==", tid))
+        );
+        return snap.size;
+      };
+
+      const expectMigrationError = async (
+        fn: () => Promise<unknown>,
+        expectedCode: string,
+        label: string
+      ): Promise<MigrationOperationError> => {
+        try {
+          await fn();
+        } catch (err) {
+          if (err instanceof MigrationOperationError && err.code === expectedCode) {
+            return err;
+          }
+          throw new Error(
+            `${label}: متوقع MigrationOperationError(${expectedCode}) لكن حصلنا على: ${
+              err instanceof Error ? `${err.name}: ${err.message}` : String(err)
+            }`
+          );
+        }
+        throw new Error(`${label}: نجحت العملية بينما كان يجب رفضها برمز ${expectedCode}`);
+      };
+
+      const withIsolatedHooks = async <T>(
+        hooks: Parameters<typeof __setMigrationTestHooksForNodeTestsOnly>[0],
+        fn: () => Promise<T>
+      ): Promise<T> => {
+        process.env.SHUBBAKI_MIGRATION_TEST_HOOKS = "1";
+        try {
+          __setMigrationTestHooksForNodeTestsOnly(hooks);
+          return await fn();
+        } finally {
+          __setMigrationTestHooksForNodeTestsOnly(null);
+          delete process.env.SHUBBAKI_MIGRATION_TEST_HOOKS;
+        }
+      };
+
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const db = asDb(ctx);
+        // 1+2) حساب نظيف ومسوّى للمستخدم العادي (لاختبار رفض حتى skipped لمستخدم غير مخوّل ومدير غير موثّق)
+        await setDoc(
+          doc(db, "tenants", "sec_regular_u"),
+          makeSeedTenant("sec_regular_u", "sec_regular@w.jo", {
+            subscriptionStatus: "active",
+            planId: "pro",
+            activatedAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+            subscriptionDays: 30,
+            activeUntil: null,
+            requestLocksReconciled: true,
+          })
+        );
+        // 3) manual_review_blocked: طلبان مكرران + مؤشر يتيم
+        await setDoc(
+          doc(db, "tenants", "sec_dup_with_orphan"),
+          makeSeedTenant("sec_dup_with_orphan", "sec_do@w.jo", {
+            subscriptionStatus: "trialing",
+            planId: "trial",
+            pendingSubRequestId: "ghost_dup_sub_ptr",
+            requestLocksReconciled: false,
+          })
+        );
+        await setDoc(
+          doc(db, "activation_requests", "sec_do_r1"),
+          mkReq("sec_do_r1", "sec_dup_with_orphan", "sec_do@w.jo")
+        );
+        await setDoc(
+          doc(db, "activation_requests", "sec_do_r2"),
+          mkReq("sec_do_r2", "sec_dup_with_orphan", "sec_do@w.jo")
+        );
+        // 4) حساب مسوّى لديه مؤشر يتيم + طلب pending حي غير مربوط
+        await setDoc(
+          doc(db, "tenants", "sec_rec_orphan_live"),
+          makeSeedTenant("sec_rec_orphan_live", "sec_rol@w.jo", {
+            subscriptionStatus: "trialing",
+            planId: "trial",
+            pendingSubRequestId: "ghost_rec_ptr_live",
+            requestLocksReconciled: true,
+          })
+        );
+        await setDoc(
+          doc(db, "activation_requests", "sec_rol_live_req"),
+          mkReq("sec_rol_live_req", "sec_rec_orphan_live", "sec_rol@w.jo")
+        );
+        // 5+6) 3 حسابات لاختبار فشل التحقق البعدي بعد نجاح المعاملة (VERIFICATION_MISMATCH غير قابل للإعادة)
+        await setDoc(
+          doc(db, "tenants", "sec_vm_reconcile"),
+          makeSeedTenant("sec_vm_reconcile", "sec_vmr@w.jo", {
+            subscriptionStatus: "trialing",
+            planId: "trial",
+            requestLocksReconciled: false,
+          })
+        );
+        await setDoc(
+          doc(db, "tenants", "sec_vm_orphan"),
+          makeSeedTenant("sec_vm_orphan", "sec_vmo@w.jo", {
+            subscriptionStatus: "active",
+            planId: "pro",
+            activatedAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+            subscriptionDays: 30,
+            activeUntil: null,
+            pendingSubRequestId: "ghost_vm_orphan",
+            requestLocksReconciled: true,
+          })
+        );
+        await setDoc(
+          doc(db, "tenants", "sec_vm_pp"),
+          makeSeedTenant("sec_vm_pp", "sec_vmpp@w.jo", {
+            subscriptionStatus: "pending_payment",
+            planId: "trial",
+            trialDays: 7,
+            createdAt: Timestamp.fromMillis(nowMs - 20 * DAY_MS),
+            pendingSubRequestId: "ghost_vm_pp",
+            requestLocksReconciled: false,
+          })
+        );
+        // 7) حساب لاختبار إعادة محاولة clear_orphan_sub دون تحويلها إلى reconcile (A4)
+        await setDoc(
+          doc(db, "tenants", "sec_retry_orphan"),
+          makeSeedTenant("sec_retry_orphan", "sec_ro@w.jo", {
+            subscriptionStatus: "active",
+            planId: "pro",
+            activatedAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+            subscriptionDays: 30,
+            activeUntil: null,
+            pendingSubRequestId: "ghost_retry_sub_ptr",
+            requestLocksReconciled: true,
+          })
+        );
+        // 9) مستند قديم تالف: tenantId == uid مع ownerUid مختلف
+        await setDoc(
+          doc(db, "tenants", "sec_corrupt_owner"),
+          makeSeedTenant("sec_corrupt_owner", "sec_co@w.jo", {
+            subscriptionStatus: "pending_payment",
+            planId: "trial",
+            pendingSubRequestId: "ghost_corrupt_ptr",
+            requestLocksReconciled: false,
+          })
+        );
+        await setDoc(
+          doc(db, "activation_requests", "sec_corrupt_req"),
+          mkReq("sec_corrupt_req", "sec_corrupt_owner", "sec_co@w.jo", {
+            tenantId: "sec_corrupt_owner",
+            ownerUid: "another_legacy_uid",
+          })
+        );
+        // 10) فشل منتصف المعاملة في clear_orphan وresolve_stale_pending_payment
+        await setDoc(
+          doc(db, "tenants", "sec_mid_orphan"),
+          makeSeedTenant("sec_mid_orphan", "sec_mo@w.jo", {
+            subscriptionStatus: "active",
+            planId: "pro",
+            activatedAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+            subscriptionDays: 30,
+            activeUntil: null,
+            pendingSubRequestId: "ghost_mid_orphan",
+            requestLocksReconciled: true,
+          })
+        );
+        await setDoc(
+          doc(db, "tenants", "sec_mid_pp"),
+          makeSeedTenant("sec_mid_pp", "sec_mpp@w.jo", {
+            subscriptionStatus: "pending_payment",
+            planId: "trial",
+            trialDays: 7,
+            createdAt: Timestamp.fromMillis(nowMs - 20 * DAY_MS),
+            pendingSubRequestId: "ghost_mid_pp",
+            requestLocksReconciled: false,
+          })
+        );
+        // 11) تشغيل عمليتي تسوية متزامنتين للحساب نفسه
+        await setDoc(
+          doc(db, "tenants", "sec_race_reconcile"),
+          makeSeedTenant("sec_race_reconcile", "sec_rr@w.jo", {
+            subscriptionStatus: "trialing",
+            planId: "trial",
+            requestLocksReconciled: false,
+          })
+        );
+        // 12) تغيّر المؤشر أو الطلبات بعد Dry Run -> STALE_DRY_RUN_PLAN
+        await setDoc(
+          doc(db, "tenants", "sec_stale_ptr"),
+          makeSeedTenant("sec_stale_ptr", "sec_sp@w.jo", {
+            subscriptionStatus: "trialing",
+            planId: "trial",
+            requestLocksReconciled: false,
+          })
+        );
+        await setDoc(
+          doc(db, "tenants", "sec_stale_reqs"),
+          makeSeedTenant("sec_stale_reqs", "sec_sr@w.jo", {
+            subscriptionStatus: "trialing",
+            planId: "trial",
+            requestLocksReconciled: false,
+          })
+        );
+        // 13) حماية طلب pending حي عند معالجة pending_payment (مربوط وغير مربوط)
+        await setDoc(
+          doc(db, "tenants", "sec_pp_live_unlinked"),
+          makeSeedTenant("sec_pp_live_unlinked", "sec_pplu@w.jo", {
+            subscriptionStatus: "pending_payment",
+            planId: "trial",
+            requestLocksReconciled: false,
+          })
+        );
+        await setDoc(
+          doc(db, "activation_requests", "sec_pplu_req"),
+          mkReq("sec_pplu_req", "sec_pp_live_unlinked", "sec_pplu@w.jo")
+        );
+        await setDoc(
+          doc(db, "tenants", "sec_pp_live_linked"),
+          makeSeedTenant("sec_pp_live_linked", "sec_ppll@w.jo", {
+            subscriptionStatus: "pending_payment",
+            planId: "trial",
+            pendingSubRequestId: "sec_ppll_req",
+            requestLocksReconciled: false,
+          })
+        );
+        await setDoc(
+          doc(db, "activation_requests", "sec_ppll_req"),
+          mkReq("sec_ppll_req", "sec_pp_live_linked", "sec_ppll@w.jo")
+        );
+        // 14) حسابات active وtrialing سارية لا تتحول إلى expired
+        await setDoc(
+          doc(db, "tenants", "sec_pp_recover_active"),
+          makeSeedTenant("sec_pp_recover_active", "sec_ppra@w.jo", {
+            subscriptionStatus: "pending_payment",
+            planId: "pro",
+            activatedAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+            subscriptionDays: 30,
+            activeUntil: null,
+            pendingSubRequestId: "ghost_pp_active",
+            requestLocksReconciled: false,
+          })
+        );
+        await setDoc(
+          doc(db, "tenants", "sec_pp_recover_trial"),
+          makeSeedTenant("sec_pp_recover_trial", "sec_pprt@w.jo", {
+            subscriptionStatus: "pending_payment",
+            planId: "trial",
+            trialDays: 7,
+            createdAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+            pendingSubRequestId: "ghost_pp_trial",
+            requestLocksReconciled: false,
+          })
+        );
+        await setDoc(
+          doc(db, "tenants", "sec_already_active"),
+          makeSeedTenant("sec_already_active", "sec_aa@w.jo", {
+            subscriptionStatus: "active",
+            planId: "pro",
+            activatedAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+            subscriptionDays: 30,
+            activeUntil: null,
+            requestLocksReconciled: true,
+          })
+        );
+        await setDoc(
+          doc(db, "tenants", "sec_already_trialing"),
+          makeSeedTenant("sec_already_trialing", "sec_at@w.jo", {
+            subscriptionStatus: "trialing",
+            planId: "trial",
+            trialDays: 7,
+            createdAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+            requestLocksReconciled: true,
+          })
+        );
+        // 15) عدم تمرير bindSubRequestId / bindAddonRequestId لا يسمح بتسوية غير صحيحة
+        await setDoc(
+          doc(db, "tenants", "sec_nobind_sub"),
+          makeSeedTenant("sec_nobind_sub", "sec_nbs@w.jo", {
+            subscriptionStatus: "trialing",
+            planId: "trial",
+            requestLocksReconciled: false,
+          })
+        );
+        await setDoc(
+          doc(db, "activation_requests", "sec_nbs_req"),
+          mkReq("sec_nbs_req", "sec_nobind_sub", "sec_nbs@w.jo")
+        );
+        await setDoc(
+          doc(db, "tenants", "sec_nobind_addon"),
+          makeSeedTenant("sec_nobind_addon", "sec_nba@w.jo", {
+            subscriptionStatus: "active",
+            planId: "business",
+            activatedAt: Timestamp.fromMillis(nowMs - 2 * DAY_MS),
+            subscriptionDays: 30,
+            activeUntil: null,
+            requestLocksReconciled: false,
+          })
+        );
+        await setDoc(
+          doc(db, "activation_requests", "sec_nba_req"),
+          mkReq("sec_nba_req", "sec_nobind_addon", "sec_nba@w.jo", {
+            planId: "business",
+            requestType: "extra_types_addon",
+            extraTypesCount: 5,
+            addonPriceJod: 10,
+          })
+        );
+        await setDoc(
+          doc(db, "tenants", "sec_nobind_orphan"),
+          makeSeedTenant("sec_nobind_orphan", "sec_nbo@w.jo", {
+            subscriptionStatus: "trialing",
+            planId: "trial",
+            pendingSubRequestId: "ghost_nobind_ptr",
+            requestLocksReconciled: false,
+          })
+        );
+      });
+
+      // [اختبار 1] مستخدم عادي يستدعي كل دالة إدارية مباشرة (بما في ذلك على حسابه المسوّى حيث كان سيحدث skipped!) -> رفض PERMISSION_DENIED
+      await expectMigrationError(
+        () => verifyTenantReconciliationWithDb(regularUserDb, regularUserActor, "sec_regular_u"),
+        "PERMISSION_DENIED",
+        "1a-regular-verify"
+      );
+      await expectMigrationError(
+        () => adminClearOrphanedRequestLockWithDb(regularUserDb, regularUserActor, "sec_regular_u", "subscription"),
+        "PERMISSION_DENIED",
+        "1b-regular-clear-orphan"
+      );
+      await expectMigrationError(
+        () => adminResolveStalePendingPaymentWithDb(regularUserDb, regularUserActor, "sec_regular_u"),
+        "PERMISSION_DENIED",
+        "1c-regular-resolve-pp"
+      );
+      await expectMigrationError(
+        () => adminReconcileTenantRequestLocksWithDb(regularUserDb, regularUserActor, "sec_regular_u"),
+        "PERMISSION_DENIED",
+        "1d-regular-reconcile"
+      );
+      if ((await countLogs("sec_regular_u")) !== 0) {
+        throw new Error("المستخدم العادي يجب ألا يكتب أي سجل تدقيق");
+      }
+
+      // [اختبار 2] مدير ببريد غير موثّق يحاول التنفيذ في طبقة الخدمة ومباشرة عبر SDK
+      await expectMigrationError(
+        () => verifyTenantReconciliationWithDb(unverifiedAdminDb, unverifiedAdminActor, "sec_regular_u"),
+        "PERMISSION_DENIED",
+        "2a-unverified-verify"
+      );
+      await expectMigrationError(
+        () => adminClearOrphanedRequestLockWithDb(unverifiedAdminDb, unverifiedAdminActor, "sec_regular_u", "subscription"),
+        "PERMISSION_DENIED",
+        "2b-unverified-clear-orphan"
+      );
+      await expectMigrationError(
+        () => adminResolveStalePendingPaymentWithDb(unverifiedAdminDb, unverifiedAdminActor, "sec_regular_u"),
+        "PERMISSION_DENIED",
+        "2c-unverified-resolve-pp"
+      );
+      await expectMigrationError(
+        () => adminReconcileTenantRequestLocksWithDb(unverifiedAdminDb, unverifiedAdminActor, "sec_regular_u"),
+        "PERMISSION_DENIED",
+        "2d-unverified-reconcile"
+      );
+      await assertFails(
+        updateDoc(doc(unverifiedAdminDb, "tenants", "sec_race_reconcile"), {
+          requestLocksReconciled: true,
+          adminNote: "محاولة مدير غير موثّق",
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // [اختبار 3] manual_review_blocked مع طلبات مكررة ومؤشر يتيم -> رفض MANUAL_REVIEW_BLOCKED بلا تعديل وبلا audit_logs
+      await expectMigrationError(
+        () => adminClearOrphanedRequestLockWithDb(adminDb, adminActor, "sec_dup_with_orphan", "subscription"),
+        "MANUAL_REVIEW_BLOCKED",
+        "3-dup-with-orphan-clear"
+      );
+      const dupOrphSnap = await getDoc(doc(adminDb, "tenants", "sec_dup_with_orphan"));
+      if (dupOrphSnap.data()?.pendingSubRequestId !== "ghost_dup_sub_ptr" || (await countLogs("sec_dup_with_orphan")) !== 0) {
+        throw new Error("يجب بقاء المؤشر دون تعديل وصفر audit_logs لـ sec_dup_with_orphan");
+      }
+
+      // [اختبار 4] حساب مسوّى لديه مؤشر يتيم + طلب pending حي غير مربوط -> رفض تفريغ المؤشر + بقاء القفل مانعاً لإنشاء طلب مكرر
+      await expectMigrationError(
+        () => adminClearOrphanedRequestLockWithDb(adminDb, adminActor, "sec_rec_orphan_live", "subscription"),
+        "LIVE_POINTER_PROTECTED",
+        "4-reconciled-orphan-with-unlinked-live"
+      );
+      const rolSnap = await getDoc(doc(adminDb, "tenants", "sec_rec_orphan_live"));
+      if (rolSnap.data()?.pendingSubRequestId !== "ghost_rec_ptr_live" || (await countLogs("sec_rec_orphan_live")) !== 0) {
+        throw new Error("يجب بقاء المؤشر محمياً وعدم فتح القفل في sec_rec_orphan_live");
+      }
+      const rolUserDb = asDb(
+        testEnv.authenticatedContext("sec_rec_orphan_live", { email: "sec_rol@w.jo", email_verified: true })
+      );
+      await assertFails(
+        runTransaction(rolUserDb, async (tx) => {
+          tx.set(doc(rolUserDb, "activation_requests", "sec_rol_dup_attempt"), {
+            ...mkReq("sec_rol_dup_attempt", "sec_rec_orphan_live", "sec_rol@w.jo"),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(doc(rolUserDb, "tenants", "sec_rec_orphan_live"), {
+            pendingSubRequestId: "sec_rol_dup_attempt",
+            updatedAt: serverTimestamp(),
+          });
+        })
+      );
+
+      // [اختبار 5 و6] فشل التحقق البعدي بعد نجاح المعاملة في الدوال الثلاث -> VERIFICATION_MISMATCH غير قابل للإعادة + استبعاد من selectRetryableFailedPlans
+      const vmRecErr = await withIsolatedHooks(
+        {
+          afterCommitBeforeVerify: async (op, tid, auditId) => {
+            if (op === "reconcile" && tid === "sec_vm_reconcile" && auditId) {
+              await testEnv.withSecurityRulesDisabled(async (ctx) => {
+                await deleteDoc(doc(asDb(ctx), "audit_logs", auditId));
+              });
+            }
+          },
+        },
+        () =>
+          expectMigrationError(
+            () => adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "sec_vm_reconcile"),
+            "VERIFICATION_MISMATCH",
+            "5a-vm-reconcile"
+          )
+      );
+      if (vmRecErr.retryable || !vmRecErr.auditLogId || vmRecErr.verification?.verified !== false) {
+        throw new Error("VERIFICATION_MISMATCH في reconcile يجب أن يكون غير قابل للإعادة مع auditLogId وverification.verified=false");
+      }
+
+      const vmOrphErr = await withIsolatedHooks(
+        {
+          afterCommitBeforeVerify: async (op, tid, auditId) => {
+            if (op === "clear_orphan" && tid === "sec_vm_orphan" && auditId) {
+              await testEnv.withSecurityRulesDisabled(async (ctx) => {
+                await deleteDoc(doc(asDb(ctx), "audit_logs", auditId));
+              });
+            }
+          },
+        },
+        () =>
+          expectMigrationError(
+            () => adminClearOrphanedRequestLockWithDb(adminDb, adminActor, "sec_vm_orphan", "subscription"),
+            "VERIFICATION_MISMATCH",
+            "5b-vm-clear-orphan"
+          )
+      );
+      if (vmOrphErr.retryable || !vmOrphErr.auditLogId || vmOrphErr.verification?.verified !== false) {
+        throw new Error("VERIFICATION_MISMATCH في clear_orphan يجب ألا يُرجع succeeded ويجب أن يكون غير قابل للإعادة");
+      }
+
+      const vmPpErr = await withIsolatedHooks(
+        {
+          afterCommitBeforeVerify: async (op, tid, auditId) => {
+            if (op === "resolve_stale_pending_payment" && tid === "sec_vm_pp" && auditId) {
+              await testEnv.withSecurityRulesDisabled(async (ctx) => {
+                await deleteDoc(doc(asDb(ctx), "audit_logs", auditId));
+              });
+            }
+          },
+        },
+        () =>
+          expectMigrationError(
+            () => adminResolveStalePendingPaymentWithDb(adminDb, adminActor, "sec_vm_pp"),
+            "VERIFICATION_MISMATCH",
+            "5c-vm-resolve-pp"
+          )
+      );
+      if (vmPpErr.retryable || !vmPpErr.auditLogId || vmPpErr.verification?.verified !== false) {
+        throw new Error("VERIFICATION_MISMATCH في resolve_stale_pending_payment يجب ألا يُرجع succeeded ويجب أن يكون غير قابل للإعادة");
+      }
+
+      // التحقق من أن selectRetryableFailedPlans تستبعد VERIFICATION_MISMATCH ولا تعيد التنفيذ أو تنشئ audit log إضافياً
+      const vmTenantSnap = await getDoc(doc(adminDb, "tenants", "sec_vm_reconcile"));
+      const vmInv = buildMigrationInventory([vmTenantSnap.data() as TenantAccount], []);
+      const vmRetryPick = selectRetryableFailedPlans(
+        [
+          {
+            tenantId: "sec_vm_reconcile",
+            workshopName: "ورشة",
+            email: "sec_vmr@w.jo",
+            status: "failed",
+            actionType: "reconcile",
+            auditLogId: vmRecErr.auditLogId,
+            beforeState: vmRecErr.beforeState,
+            afterState: vmRecErr.afterState,
+            message: vmRecErr.message,
+            errorCode: "VERIFICATION_MISMATCH",
+            retryable: vmRecErr.retryable,
+            verification: vmRecErr.verification,
+            executedAtIso: new Date().toISOString(),
+          },
+        ],
+        vmInv
+      );
+      if (vmRetryPick.retryPlans.length !== 0 || vmRetryPick.blockedFromRetry.length !== 1) {
+        throw new Error("selectRetryableFailedPlans يجب أن تستبعد VERIFICATION_MISMATCH كلياً");
+      }
+
+      // [اختبار 7] إعادة محاولة clear_orphan_sub دون تحويلها إلى reconcile (A4)
+      const retryOrphTenant = (await getDoc(doc(adminDb, "tenants", "sec_retry_orphan"))).data() as TenantAccount;
+      const retryOrphInv0 = buildMigrationInventory([retryOrphTenant], []);
+      const retryOrphPlan0 = buildOrphanClearDryRunPlan(retryOrphInv0.byTenantId["sec_retry_orphan"], "subscription");
+      const retryOrphBatch1 = await withIsolatedHooks(
+        {
+          beforeCommit: (op, tid) => {
+            if (op === "clear_orphan" && tid === "sec_retry_orphan") {
+              throw new Error("Transient clear_orphan failure");
+            }
+          },
+        },
+        () =>
+          runSafeMigrationBatch({
+            plans: [retryOrphPlan0],
+            executeOne: (p) => adminClearOrphanedRequestLockWithDb(adminDb, adminActor, p.tenantId, "subscription"),
+          })
+      );
+      if (retryOrphBatch1.failedCount !== 1 || retryOrphBatch1.results[0].actionType !== "clear_orphan_sub" || !retryOrphBatch1.results[0].retryable) {
+        throw new Error("فشل clear_orphan_sub المؤقت يجب أن يُسجَّل كـ failed قابل للإعادة");
+      }
+      const retryOrphFresh = buildMigrationInventory(
+        [(await getDoc(doc(adminDb, "tenants", "sec_retry_orphan"))).data() as TenantAccount],
+        []
+      );
+      const retryOrphPick = selectRetryableFailedPlans(retryOrphBatch1.results, retryOrphFresh);
+      if (
+        retryOrphPick.retryPlans.length !== 1 ||
+        retryOrphPick.retryPlans[0].actionType !== "clear_orphan_sub" ||
+        retryOrphPick.retryPlans[0].expectedRuleBranch !== "A2"
+      ) {
+        throw new Error("selectRetryableFailedPlans يجب أن تحافظ على clear_orphan_sub (A2) دون تحويلها إلى reconcile (A4)");
+      }
+      const retryOrphRes2 = await assertSucceeds(
+        adminClearOrphanedRequestLockWithDb(adminDb, adminActor, retryOrphPick.retryPlans[0].tenantId, "subscription")
+      );
+      if (retryOrphRes2.status !== "succeeded" || !retryOrphRes2.verification?.verified) {
+        throw new Error("فشلت إعادة تنفيذ clear_orphan_sub بعد الإصلاح");
+      }
+
+      // [اختبار 8] رفض أكثر من 10 خطط في selectRetryableFailedPlans
+      const cap11Tenants = Array.from({ length: 11 }, (_, i) =>
+        makeSeedTenant(`sec_cap_${i}`, `sec_cap_${i}@w.jo`, { requestLocksReconciled: false }) as unknown as TenantAccount
+      );
+      const cap11Inv = buildMigrationInventory(cap11Tenants, []);
+      await expectMigrationError(
+        async () =>
+          selectRetryableFailedPlans(
+            cap11Tenants.map((t) => ({
+              tenantId: t.ownerUid,
+              workshopName: t.workshopName,
+              email: t.email,
+              status: "failed",
+              actionType: "reconcile",
+              auditLogId: null,
+              beforeState: "",
+              afterState: "",
+              message: "فشل مؤقت",
+              errorCode: "TRANSACTION_FAILED",
+              retryable: true,
+              verification: null,
+              executedAtIso: new Date().toISOString(),
+            })),
+            cap11Inv
+          ),
+        "BATCH_LIMIT_EXCEEDED",
+        "8-select-retry-over-10"
+      );
+
+      // [اختبار 9] اختلاف ownerUid وtenantId في مستند قديم -> يُكتشف بالاستعلام الموحّد ويُحجب في الدوال الثلاث والتحقق البعدي
+      const corruptFetched = await fetchTenantActivationRequestsWithDb(adminDb, adminActor, "sec_corrupt_owner");
+      if (!corruptFetched.some((r) => r.id === "sec_corrupt_req")) {
+        throw new Error("الاستعلام الموحّد يجب أن يعثر على المستند القديم التالف الذي يطابق tenantId ويختلف فيه ownerUid");
+      }
+      await expectMigrationError(
+        () => adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "sec_corrupt_owner"),
+        "MANUAL_REVIEW_BLOCKED",
+        "9a-corrupt-reconcile"
+      );
+      await expectMigrationError(
+        () => adminClearOrphanedRequestLockWithDb(adminDb, adminActor, "sec_corrupt_owner", "subscription"),
+        "MANUAL_REVIEW_BLOCKED",
+        "9b-corrupt-clear-orphan"
+      );
+      await expectMigrationError(
+        () => adminResolveStalePendingPaymentWithDb(adminDb, adminActor, "sec_corrupt_owner"),
+        "MANUAL_REVIEW_BLOCKED",
+        "9c-corrupt-resolve-pp"
+      );
+      const corruptVerify = await verifyTenantReconciliationWithDb(adminDb, adminActor, "sec_corrupt_owner", {
+        requireReconciled: false,
+      });
+      if (corruptVerify.verified) {
+        throw new Error("التحقق البعدي يجب أن يكشف المستند التالف ويرفض verified=true");
+      }
+
+      // [اختبار 10] فشل منتصف المعاملة في clear_orphan وresolve_stale_pending_payment + منع تفعيل hooks خارج بيئة الاختبار
+      let hookOutsideErr: unknown = null;
+      delete process.env.SHUBBAKI_MIGRATION_TEST_HOOKS;
+      try {
+        __setMigrationTestHooksForNodeTestsOnly({ beforeCommit: () => {} });
+      } catch (e) {
+        hookOutsideErr = e;
+      }
+      if (!hookOutsideErr) {
+        throw new Error("يجب رفض تفعيل test hooks خارج بيئة الاختبار المعزولة");
+      }
+
+      const midOrphErr = await withIsolatedHooks(
+        {
+          beforeCommit: (op, tid) => {
+            if (op === "clear_orphan" && tid === "sec_mid_orphan") {
+              throw new Error("Internal simulated firestore crash details");
+            }
+          },
+        },
+        () =>
+          expectMigrationError(
+            () => adminClearOrphanedRequestLockWithDb(adminDb, adminActor, "sec_mid_orphan", "subscription"),
+            "TRANSACTION_FAILED",
+            "10a-mid-clear-orphan"
+          )
+      );
+      if (
+        !midOrphErr.retryable ||
+        midOrphErr.message.includes("Internal simulated") ||
+        midOrphErr.message.includes("authInfo")
+      ) {
+        throw new Error("خطأ clear_orphan يجب أن يكون موحّداً دون كشف تفاصيل Firestore الداخلية");
+      }
+      const midOrphSnap = await getDoc(doc(adminDb, "tenants", "sec_mid_orphan"));
+      if (midOrphSnap.data()?.pendingSubRequestId !== "ghost_mid_orphan" || (await countLogs("sec_mid_orphan")) !== 0) {
+        throw new Error("فشل منتصف المعاملة في clear_orphan يجب ألا يترك تعديلاً جزئياً أو audit_log يتيماً");
+      }
+
+      const midPpErr = await withIsolatedHooks(
+        {
+          beforeCommit: (op, tid) => {
+            if (op === "resolve_stale_pending_payment" && tid === "sec_mid_pp") {
+              throw new Error("Internal simulated firestore crash details");
+            }
+          },
+        },
+        () =>
+          expectMigrationError(
+            () => adminResolveStalePendingPaymentWithDb(adminDb, adminActor, "sec_mid_pp"),
+            "TRANSACTION_FAILED",
+            "10b-mid-resolve-pp"
+          )
+      );
+      if (
+        !midPpErr.retryable ||
+        midPpErr.message.includes("Internal simulated") ||
+        midPpErr.message.includes("authInfo")
+      ) {
+        throw new Error("خطأ resolve_stale_pending_payment يجب أن يكون موحّداً دون كشف تفاصيل Firestore الداخلية");
+      }
+      const midPpSnap = await getDoc(doc(adminDb, "tenants", "sec_mid_pp"));
+      if (midPpSnap.data()?.subscriptionStatus !== "pending_payment" || (await countLogs("sec_mid_pp")) !== 0) {
+        throw new Error("فشل منتصف المعاملة في resolve_stale_pending_payment يجب ألا يترك تعديلاً جزئياً أو audit_log يتيماً");
+      }
+
+      // [اختبار 11] تشغيل عمليتي تسوية متزامنتين للحساب نفسه -> نتيجة متسقة وسجل audit_log واحد فقط
+      const raceResults = await Promise.allSettled([
+        adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "sec_race_reconcile"),
+        adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "sec_race_reconcile"),
+      ]);
+      const raceFulfilled = raceResults
+        .filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof adminReconcileTenantRequestLocksWithDb>>> => r.status === "fulfilled")
+        .map((r) => r.value);
+      const raceSucceededCount = raceFulfilled.filter((r) => r.status === "succeeded").length;
+      const raceLogs = await countLogs("sec_race_reconcile");
+      const raceVerify = await verifyTenantReconciliationWithDb(adminDb, adminActor, "sec_race_reconcile", {
+        requireReconciled: true,
+      });
+      if (raceSucceededCount !== 1 || raceLogs !== 1 || !raceVerify.verified) {
+        throw new Error(
+          `التسوية المتزامنة يجب أن تنتهي بنجاح واحد وسجل audit_log واحد وحالة متسقة (succeeded=${raceSucceededCount}, logs=${raceLogs})`
+        );
+      }
+
+      // [اختبار 12] تغيّر المؤشر أو الطلبات بعد Dry Run -> رفض STALE_DRY_RUN_PLAN
+      const stalePtrTenant = (await getDoc(doc(adminDb, "tenants", "sec_stale_ptr"))).data() as TenantAccount;
+      const stalePtrPlan = buildTenantReconciliationPlan(
+        buildMigrationInventory([stalePtrTenant], []).byTenantId["sec_stale_ptr"]
+      );
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await updateDoc(doc(asDb(ctx), "tenants", "sec_stale_ptr"), {
+          pendingSubRequestId: "ghost_changed_after_dryrun",
+        });
+      });
+      await expectMigrationError(
+        () =>
+          adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "sec_stale_ptr", {
+            expectedDryRun: stalePtrPlan,
+          }),
+        "STALE_DRY_RUN_PLAN",
+        "12a-stale-pointer"
+      );
+      if ((await countLogs("sec_stale_ptr")) !== 0) {
+        throw new Error("رفض STALE_DRY_RUN_PLAN يجب ألا يكتب audit_log");
+      }
+
+      const staleReqsTenant = (await getDoc(doc(adminDb, "tenants", "sec_stale_reqs"))).data() as TenantAccount;
+      const staleReqsPlan = buildTenantReconciliationPlan(
+        buildMigrationInventory([staleReqsTenant], []).byTenantId["sec_stale_reqs"]
+      );
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await setDoc(
+          doc(asDb(ctx), "activation_requests", "sec_sr_new_req"),
+          mkReq("sec_sr_new_req", "sec_stale_reqs", "sec_sr@w.jo")
+        );
+      });
+      await expectMigrationError(
+        () =>
+          adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "sec_stale_reqs", {
+            expectedDryRun: staleReqsPlan,
+          }),
+        "STALE_DRY_RUN_PLAN",
+        "12b-stale-requests"
+      );
+
+      // [اختبار 13] حماية طلب pending حي عند معالجة pending_payment (مربوط وغير مربوط)
+      await expectMigrationError(
+        () => adminResolveStalePendingPaymentWithDb(adminDb, adminActor, "sec_pp_live_unlinked"),
+        "LIVE_POINTER_PROTECTED",
+        "13a-pp-live-unlinked"
+      );
+      await expectMigrationError(
+        () => adminResolveStalePendingPaymentWithDb(adminDb, adminActor, "sec_pp_live_linked"),
+        "LIVE_POINTER_PROTECTED",
+        "13b-pp-live-linked"
+      );
+      if (
+        (await getDoc(doc(adminDb, "tenants", "sec_pp_live_unlinked"))).data()?.subscriptionStatus !== "pending_payment" ||
+        (await getDoc(doc(adminDb, "tenants", "sec_pp_live_linked"))).data()?.subscriptionStatus !== "pending_payment" ||
+        (await countLogs("sec_pp_live_unlinked")) !== 0 ||
+        (await countLogs("sec_pp_live_linked")) !== 0
+      ) {
+        throw new Error("يجب الحفاظ على pending_payment عند وجود طلب اشتراك معلّق حي");
+      }
+
+      // [اختبار 14] التأكد من أن الحساب active أو trialing الساري لا يُحوّل إلى expired بشكل غير صحيح
+      const resRecoverActive = await assertSucceeds(
+        adminResolveStalePendingPaymentWithDb(adminDb, adminActor, "sec_pp_recover_active")
+      );
+      if (resRecoverActive.status !== "succeeded" || resRecoverActive.verification?.subscriptionStatus !== "active" || !resRecoverActive.verification?.verified) {
+        throw new Error(`الحساب المدفوع الساري يجب أن يعود إلى active وليس expired (النتيجة: ${resRecoverActive.verification?.subscriptionStatus})`);
+      }
+      const resRecoverTrial = await assertSucceeds(
+        adminResolveStalePendingPaymentWithDb(adminDb, adminActor, "sec_pp_recover_trial")
+      );
+      if (resRecoverTrial.status !== "succeeded" || resRecoverTrial.verification?.subscriptionStatus !== "trialing" || !resRecoverTrial.verification?.verified) {
+        throw new Error(`الحساب التجريبي الساري يجب أن يعود إلى trialing وليس expired (النتيجة: ${resRecoverTrial.verification?.subscriptionStatus})`);
+      }
+      const resSkipActive = await assertSucceeds(
+        adminResolveStalePendingPaymentWithDb(adminDb, adminActor, "sec_already_active")
+      );
+      const resSkipTrial = await assertSucceeds(
+        adminResolveStalePendingPaymentWithDb(adminDb, adminActor, "sec_already_trialing")
+      );
+      if (
+        resSkipActive.status !== "skipped" ||
+        resSkipActive.verification?.subscriptionStatus !== "active" ||
+        resSkipTrial.status !== "skipped" ||
+        resSkipTrial.verification?.subscriptionStatus !== "trialing"
+      ) {
+        throw new Error("الحساب active أو trialing يجب ألا يتغير أو يتحول إلى expired");
+      }
+
+      // [اختبار 15] عدم تمرير bindSubRequestId أو bindAddonRequestId لا يؤدي إلى تسوية غير صحيحة
+      await expectMigrationError(
+        () => adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "sec_nobind_sub"),
+        "STALE_DRY_RUN_PLAN",
+        "15a-nobind-sub"
+      );
+      await expectMigrationError(
+        () => adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "sec_nobind_addon"),
+        "STALE_DRY_RUN_PLAN",
+        "15b-nobind-addon"
+      );
+      await expectMigrationError(
+        () => adminReconcileTenantRequestLocksWithDb(adminDb, adminActor, "sec_nobind_orphan"),
+        "STALE_DRY_RUN_PLAN",
+        "15c-nobind-orphan"
+      );
+      for (const tid of ["sec_nobind_sub", "sec_nobind_addon", "sec_nobind_orphan"]) {
+        const snap = await getDoc(doc(adminDb, "tenants", tid));
+        if (snap.data()?.requestLocksReconciled === true || (await countLogs(tid)) !== 0) {
+          throw new Error(`يجب عدم تسوية ${tid} عند غياب bindSubRequestId/bindAddonRequestId المناسب`);
+        }
       }
     });
 

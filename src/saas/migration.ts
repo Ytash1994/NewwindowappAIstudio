@@ -55,6 +55,7 @@ export const NON_RETRYABLE_MIGRATION_CODES = new Set<MigrationErrorCode>([
   "TENANT_NOT_FOUND",
   "BATCH_LIMIT_EXCEEDED",
   "PERMISSION_DENIED",
+  "VERIFICATION_MISMATCH",
 ]);
 
 export function isRetryableMigrationErrorCode(code: MigrationErrorCode | null): boolean {
@@ -62,15 +63,36 @@ export function isRetryableMigrationErrorCode(code: MigrationErrorCode | null): 
   return !NON_RETRYABLE_MIGRATION_CODES.has(code);
 }
 
+export interface MigrationOperationErrorMeta {
+  auditLogId?: string | null;
+  verification?: MigrationVerificationResult | null;
+  beforeState?: string;
+  afterState?: string;
+}
+
 export class MigrationOperationError extends Error {
   readonly code: MigrationErrorCode;
   readonly retryable: boolean;
+  readonly auditLogId: string | null;
+  readonly verification: MigrationVerificationResult | null;
+  readonly beforeState: string;
+  readonly afterState: string;
 
-  constructor(code: MigrationErrorCode, message: string, retryable?: boolean) {
+  constructor(
+    code: MigrationErrorCode,
+    message: string,
+    retryable?: boolean,
+    meta?: MigrationOperationErrorMeta
+  ) {
     super(message);
     this.name = "MigrationOperationError";
     this.code = code;
-    this.retryable = retryable ?? isRetryableMigrationErrorCode(code);
+    // فرض fail-closed: أي رمز محظور من الإعادة يبقى غير قابل للإعادة حتى لو مُرّر retryable=true خطأً
+    this.retryable = isRetryableMigrationErrorCode(code) ? (retryable ?? true) : false;
+    this.auditLogId = meta?.auditLogId ?? null;
+    this.verification = meta?.verification ?? null;
+    this.beforeState = meta?.beforeState ?? "";
+    this.afterState = meta?.afterState ?? "";
   }
 }
 
@@ -95,12 +117,14 @@ export interface TenantMigrationAuditItem {
   currentAddonPtr: string;
   pendingSubRequests: ActivationRequestDoc[];
   pendingAddonRequests: ActivationRequestDoc[];
+  corruptedPendingRequests: ActivationRequestDoc[];
   subPtrDoc: ActivationRequestDoc | null;
   addonPtrDoc: ActivationRequestDoc | null;
   subLockStatus: LockPointerStatus;
   addonLockStatus: LockPointerStatus;
   hasDuplicateSub: boolean;
   hasDuplicateAddon: boolean;
+  hasCorruptedPendingReq: boolean;
   hasOrphanSub: boolean;
   hasOrphanAddon: boolean;
   hasMissingSubPtr: boolean;
@@ -299,6 +323,9 @@ export function analyzeTenantMigration(
   const pendingAddonRequests = ownRequests.filter(
     (r) => r.status === "pending" && isAddonType(r)
   );
+  const corruptedPendingRequests = [...pendingSubRequests, ...pendingAddonRequests].filter(
+    (r) => r.tenantId !== tenantId || r.ownerUid !== tenantId
+  );
 
   const subCheck = classifyLockPointer(
     tenantId,
@@ -317,6 +344,7 @@ export function analyzeTenantMigration(
 
   const hasDuplicateSub = pendingSubRequests.length > 1;
   const hasDuplicateAddon = pendingAddonRequests.length > 1;
+  const hasCorruptedPendingReq = corruptedPendingRequests.length > 0;
   const hasOrphanSub = isOrphanStatus(subCheck.status);
   const hasOrphanAddon = isOrphanStatus(addonCheck.status);
   const hasMissingSubPtr = subCheck.status === "missing_pointer";
@@ -346,6 +374,12 @@ export function analyzeTenantMigration(
   }
   if (hasDuplicateAddon) {
     const msg = `يوجد ${pendingAddonRequests.length} طلبات حزمة أنواع إضافية معلّقة (pending) مكررة؛ يجب البتّ في الطلبات الزائدة أولاً قبل التسوية.`;
+    issues.push(msg);
+    blockedReasons.push(msg);
+  }
+  if (hasCorruptedPendingReq) {
+    const ids = corruptedPendingRequests.map((r) => r.id).join("، ");
+    const msg = `يوجد طلب معلّق تالف يختلف فيه tenantId عن ownerUid (${ids})؛ الحساب محجوب للمراجعة اليدوية قبل أي تسوية أو تحرير مؤشر.`;
     issues.push(msg);
     blockedReasons.push(msg);
   }
@@ -398,10 +432,21 @@ export function analyzeTenantMigration(
   }
 
   const canSafeReconcile = category === "safe_reconcile";
-  const canClearOrphanSub = hasOrphanSub && !hasDuplicateSub;
-  const canClearOrphanAddon = hasOrphanAddon && !hasDuplicateAddon;
+  const canClearOrphanSub =
+    hasOrphanSub &&
+    category !== "manual_review_blocked" &&
+    pendingSubRequests.length === 0 &&
+    !hasCorruptedPendingReq;
+  const canClearOrphanAddon =
+    hasOrphanAddon &&
+    category !== "manual_review_blocked" &&
+    pendingAddonRequests.length === 0 &&
+    !hasCorruptedPendingReq;
   const canResolveStalePendingPayment =
-    pendingPaymentIssue === "pending_payment_no_live_request" && !hasDuplicateSub;
+    pendingPaymentIssue === "pending_payment_no_live_request" &&
+    !hasDuplicateSub &&
+    !hasDuplicateAddon &&
+    !hasCorruptedPendingReq;
 
   return {
     tenant,
@@ -412,12 +457,14 @@ export function analyzeTenantMigration(
     currentAddonPtr,
     pendingSubRequests,
     pendingAddonRequests,
+    corruptedPendingRequests,
     subPtrDoc: subCheck.ptrDoc,
     addonPtrDoc: addonCheck.ptrDoc,
     subLockStatus: subCheck.status,
     addonLockStatus: addonCheck.status,
     hasDuplicateSub,
     hasDuplicateAddon,
+    hasCorruptedPendingReq,
     hasOrphanSub,
     hasOrphanAddon,
     hasMissingSubPtr,
@@ -693,6 +740,11 @@ export function buildOrphanClearDryRunPlan(
     blockedReasons.push("المؤشر فارغ بالفعل ولا يحتاج تحريراً.");
   } else if (lockStatus === "valid_live") {
     blockedReasons.push("ممنوع تحرير مؤشر يشير إلى طلب معلّق (pending) حي؛ يجب قبول الطلب أو رفضه.");
+  } else if (item.category === "manual_review_blocked" || item.hasCorruptedPendingReq) {
+    blockedReasons.push(
+      item.blockedReasons.join(" | ") ||
+        "الحساب محجوب للمراجعة اليدوية (manual_review_blocked) وممنوع من تحرير المؤشر قبل معالجة سبب الحظر."
+    );
   } else if (hasDup) {
     blockedReasons.push("توجد طلبات معلّقة مكررة من نفس النوع؛ يجب معالجتها من تبويب «طلبات كليك» أولاً.");
   } else if (!isAddon && sameTypePending.length === 1) {
@@ -769,6 +821,9 @@ export function buildStalePendingPaymentDryRunPlan(
   }
   if (item.subLockStatus === "valid_live") {
     blockedReasons.push("مؤشر الاشتراك يشير إلى طلب معلّق حي؛ ممنوع تعديله.");
+  }
+  if (item.hasCorruptedPendingReq) {
+    blockedReasons.push("يوجد طلب معلّق تالف يختلف فيه tenantId عن ownerUid؛ يتطلب مراجعة يدوية أولاً.");
   }
 
   if (blockedReasons.length > 0) {
@@ -848,6 +903,12 @@ export function buildBatchReconciliationDryRun(
   };
 }
 
+export type MigrationVerificationScope =
+  | "full"
+  | "subscription_lock"
+  | "addon_lock"
+  | "pending_payment";
+
 /**
  * تحقق بعدي نقي (Post-Execution Verification) من بيانات المستأجر وطلباته المقروءة حديثاً من Firestore.
  */
@@ -859,6 +920,7 @@ export function verifyReconciledTenantSnapshot(
     auditLogId?: string | null;
     auditLogExists?: boolean;
     requireReconciled?: boolean;
+    scope?: MigrationVerificationScope;
   }
 ): MigrationVerificationResult {
   const auditItem = analyzeTenantMigration(
@@ -866,28 +928,32 @@ export function verifyReconciledTenantSnapshot(
     freshTenantRequests,
     opts?.allRequestsById
   );
+  const scope: MigrationVerificationScope = opts?.scope || "full";
   const requireReconciled = opts?.requireReconciled !== false;
   const remainingIssues: string[] = [];
 
-  if (requireReconciled && !auditItem.isReconciled) {
+  if (scope === "full" && requireReconciled && !auditItem.isReconciled) {
     remainingIssues.push("حقل requestLocksReconciled لم يُضبط إلى true بعد التنفيذ.");
   }
-  if (auditItem.hasOrphanSub) {
+  if ((scope === "full" || scope === "subscription_lock" || scope === "pending_payment") && auditItem.hasOrphanSub) {
     remainingIssues.push("لا يزال مؤشر الاشتراك pendingSubRequestId يتيماً أو غير صالح.");
   }
-  if (auditItem.hasOrphanAddon) {
+  if ((scope === "full" || scope === "addon_lock") && auditItem.hasOrphanAddon) {
     remainingIssues.push("لا يزال مؤشر الإضافات pendingAddonRequestId يتيماً أو غير صالح.");
   }
-  if (auditItem.hasMissingSubPtr) {
+  if ((scope === "full" || scope === "subscription_lock" || scope === "pending_payment") && auditItem.hasMissingSubPtr) {
     remainingIssues.push("يوجد طلب اشتراك معلّق غير مربوط بمؤشر pendingSubRequestId.");
   }
-  if (auditItem.hasMissingAddonPtr) {
+  if ((scope === "full" || scope === "addon_lock") && auditItem.hasMissingAddonPtr) {
     remainingIssues.push("يوجد طلب حزمة إضافية معلّق غير مربوط بمؤشر pendingAddonRequestId.");
   }
   if (auditItem.hasDuplicateSub || auditItem.hasDuplicateAddon) {
     remainingIssues.push("توجد طلبات معلّقة مكررة لم تُعالج بعد.");
   }
-  if (auditItem.pendingPaymentIssue !== "none") {
+  if (auditItem.hasCorruptedPendingReq) {
+    remainingIssues.push("يوجد طلب معلّق تالف يختلف فيه tenantId عن ownerUid ولم يُعالج بعد.");
+  }
+  if ((scope === "full" || scope === "pending_payment") && auditItem.pendingPaymentIssue !== "none") {
     remainingIssues.push("لا تزال حالة pending_payment غير متسقة مع مؤشر الاشتراك.");
   }
   if (opts?.auditLogId && opts.auditLogExists === false) {
@@ -1022,20 +1088,24 @@ export async function runSafeMigrationBatch(params: {
     } catch (err) {
       const isMigErr = err instanceof MigrationOperationError;
       const code: MigrationErrorCode = isMigErr ? err.code : "TRANSACTION_FAILED";
-      const retryable = isMigErr ? err.retryable : isRetryableMigrationErrorCode(code);
+      const retryable = isMigErr
+        ? err.retryable && isRetryableMigrationErrorCode(code)
+        : isRetryableMigrationErrorCode(code);
       const failRes: TenantMigrationExecutionResult = {
         tenantId: plan.tenantId,
         workshopName: plan.workshopName,
         email: plan.email,
         status: "failed",
         actionType: plan.actionType,
-        auditLogId: null,
-        beforeState: "",
-        afterState: "",
-        message: err instanceof Error ? err.message : "فشل تنفيذ تسوية الحساب.",
+        auditLogId: isMigErr ? err.auditLogId : null,
+        beforeState: isMigErr ? err.beforeState : "",
+        afterState: isMigErr ? err.afterState : "",
+        message: isMigErr
+          ? err.message
+          : "فشل تنفيذ العملية دون تعديل جزئي؛ يمكن مراجعة الحالة وإعادة المحاولة عند الحاجة.",
         errorCode: code,
         retryable,
-        verification: null,
+        verification: isMigErr ? err.verification : null,
         executedAtIso: new Date().toISOString(),
       };
       results.push(failRes);
@@ -1060,8 +1130,9 @@ export async function runSafeMigrationBatch(params: {
 /**
  * استخراج الحسابات الفاشلة القابلة لإعادة المحاولة الآمنة فقط من دفعة سابقة:
  * - لا يُعيد تنفيذ أي حساب بحالة succeeded أو skipped أو stopped.
- * - لا يسمح بإعادة محاولة أي فشل قد يمس مؤشراً حياً أو يحمل خطأً غير قابل للإعادة (LIVE_POINTER_PROTECTED، DUPLICATE_PENDING_REQUESTS، إلخ).
- * - يعيد بناء معاينة Dry Run طازجة من أحدث جرد قبل السماح بإعادة المحاولة.
+ * - لا يسمح بإعادة محاولة أي فشل محمي (LIVE_POINTER_PROTECTED، DUPLICATE_PENDING_REQUESTS، VERIFICATION_MISMATCH، إلخ).
+ * - يحتفظ بنوع العملية الأصلية (actionType) ويعيد بناء الخطة المطابقة لها دون تحويل A2/A3 إلى A4.
+ * - يفرض الحد الأقصى للدفعة (MAX_MIGRATION_BATCH_SIZE = 10) داخل الدالة نفسها برمي BATCH_LIMIT_EXCEEDED.
  */
 export function selectRetryableFailedPlans(
   previousResults: TenantMigrationExecutionResult[],
@@ -1082,7 +1153,10 @@ export function selectRetryableFailedPlans(
     }
 
     if (!res.retryable || !isRetryableMigrationErrorCode(res.errorCode)) {
-      blockedFromRetry.push(res);
+      blockedFromRetry.push({
+        ...res,
+        retryable: false,
+      });
       continue;
     }
 
@@ -1097,10 +1171,35 @@ export function selectRetryableFailedPlans(
       continue;
     }
 
-    const freshPlan = buildTenantReconciliationPlan(freshItem);
+    let freshPlan: TenantMigrationDryRunPlan | null = null;
+    if (res.actionType === "reconcile") {
+      freshPlan = buildTenantReconciliationPlan(freshItem);
+    } else if (res.actionType === "clear_orphan_sub") {
+      freshPlan = buildOrphanClearDryRunPlan(freshItem, "subscription");
+    } else if (res.actionType === "clear_orphan_addon") {
+      freshPlan = buildOrphanClearDryRunPlan(freshItem, "extra_types_addon");
+    } else if (res.actionType === "resolve_stale_pending_payment") {
+      freshPlan = buildStalePendingPaymentDryRunPlan(freshItem);
+    } else {
+      blockedFromRetry.push({
+        ...res,
+        retryable: false,
+        errorCode: "MANUAL_REVIEW_BLOCKED",
+        message: "نوع العملية غير قابل لإعادة المحاولة الآمنة.",
+      });
+      continue;
+    }
+
+    const actionTypeChanged = freshPlan.actionType !== res.actionType;
+    const isBlockedCategoryForAction =
+      res.actionType === "resolve_stale_pending_payment"
+        ? freshItem.hasDuplicateSub || freshItem.hasDuplicateAddon || freshItem.hasCorruptedPendingReq
+        : freshPlan.category === "manual_review_blocked";
+
     if (
+      actionTypeChanged ||
       !freshPlan.canExecute ||
-      freshPlan.category === "manual_review_blocked" ||
+      isBlockedCategoryForAction ||
       freshPlan.touchesLivePointer
     ) {
       blockedFromRetry.push({
@@ -1112,12 +1211,20 @@ export function selectRetryableFailedPlans(
             : "STALE_DRY_RUN_PLAN",
         message:
           freshPlan.blockedReasons.join(" | ") ||
-          "تغيّرت حالة الحساب وأصبح غير قابل لإعادة المحاولة الآمنة (أو تمّت تسويته بالفعل).",
+          "تغيّرت حالة الحساب وأصبح غير قابل لإعادة المحاولة الآمنة لنفس نوع العملية.",
       });
       continue;
     }
 
     retryPlans.push(freshPlan);
+  }
+
+  if (retryPlans.length > MAX_MIGRATION_BATCH_SIZE) {
+    throw new MigrationOperationError(
+      "BATCH_LIMIT_EXCEEDED",
+      `تجاوزت الحسابات القابلة لإعادة المحاولة الحد الأقصى المسموح للدفعة (${MAX_MIGRATION_BATCH_SIZE} حسابات؛ المطلوب: ${retryPlans.length}).`,
+      false
+    );
   }
 
   return { retryPlans, blockedFromRetry, preservedResults };

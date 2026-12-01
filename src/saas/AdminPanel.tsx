@@ -40,6 +40,7 @@ import {
   buildExpiryReminderEmailContent,
   evaluateTenantAccess,
   getPlanDefaultsById,
+  isOwnerAdminEmail,
   normalizeJordanWhatsApp,
   tsToMs,
 } from "./types";
@@ -370,7 +371,22 @@ export function AdminPanel({
 
   const lastBatchRetryInfo = useMemo(() => {
     if (!lastMigrationBatch) return null;
-    return selectRetryableFailedPlans(lastMigrationBatch.results, migrationInventory);
+    try {
+      return {
+        ...selectRetryableFailedPlans(lastMigrationBatch.results, migrationInventory),
+        limitExceededMessage: null as string | null,
+      };
+    } catch (err) {
+      return {
+        retryPlans: [] as TenantMigrationDryRunPlan[],
+        blockedFromRetry: [] as TenantMigrationExecutionResult[],
+        preservedResults: [] as TenantMigrationExecutionResult[],
+        limitExceededMessage:
+          err instanceof Error
+            ? err.message
+            : `تجاوزت العمليات القابلة لإعادة المحاولة الحد الأقصى (${MAX_MIGRATION_BATCH_SIZE}).`,
+      };
+    }
   }, [lastMigrationBatch, migrationInventory]);
 
   const openDryRunModal = (
@@ -447,6 +463,10 @@ export function AdminPanel({
       onToast("لا توجد دفعة سابقة لإعادة محاولة الفاشل منها.", 3200);
       return;
     }
+    if (lastBatchRetryInfo.limitExceededMessage) {
+      onToast(lastBatchRetryInfo.limitExceededMessage, 4400);
+      return;
+    }
     const blockedNotes = lastBatchRetryInfo.blockedFromRetry.map(
       (b) => `${b.workshopName} (${b.email}): غير قابل لإعادة المحاولة الآمنة [${b.errorCode || "BLOCKED"}] — ${b.message}`
     );
@@ -462,16 +482,20 @@ export function AdminPanel({
     openDryRunModal(
       "retry",
       `معاينة إعادة محاولة الحسابات الفاشلة فقط (${lastBatchRetryInfo.retryPlans.length} حساب) — دون إعادة succeeded أو skipped`,
-      lastBatchRetryInfo.retryPlans.slice(0, MAX_MIGRATION_BATCH_SIZE),
+      lastBatchRetryInfo.retryPlans,
       blockedNotes
     );
   };
 
   const handleVerifySingleTenant = async (item: TenantMigrationAuditItem) => {
+    if (!isOwnerAdminEmail(adminUser.email) || !adminUser.emailVerified) {
+      onToast("هذه العملية محصورة بالمالك الإداري ذي البريد الموثّق فقط.", 4000);
+      return;
+    }
     setBusyId(`verify_${item.tenantId}`);
     try {
       const prevRes = migResultsByTenant[item.tenantId];
-      const v = await verifyTenantReconciliation(item.tenantId, {
+      const v = await verifyTenantReconciliation(adminUser, item.tenantId, {
         auditLogId: prevRes?.auditLogId ?? null,
         requireReconciled: item.isReconciled || prevRes?.actionType === "reconcile",
       });
@@ -483,7 +507,7 @@ export function AdminPanel({
         4000
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "";
+      const msg = err instanceof MigrationOperationError ? err.message : "";
       onToast(msg || "تعذر تنفيذ التحقق البعدي حالياً", 3800);
     } finally {
       setBusyId(null);
@@ -507,6 +531,13 @@ export function AdminPanel({
     plan: TenantMigrationDryRunPlan,
     adminNoteText: string
   ): Promise<TenantMigrationExecutionResult> => {
+    if (!isOwnerAdminEmail(adminUser.email) || !adminUser.emailVerified) {
+      throw new MigrationOperationError(
+        "PERMISSION_DENIED",
+        "هذه العملية محصورة بالمالك الإداري ذي البريد الموثّق فقط.",
+        false
+      );
+    }
     if (plan.actionType === "blocked" || !plan.canExecute) {
       throw new MigrationOperationError(
         "MANUAL_REVIEW_BLOCKED",
@@ -552,6 +583,10 @@ export function AdminPanel({
 
   const handleConfirmDryRunExecution = async () => {
     if (!dryRunModal || !dryRunConfirmed || migRunning) return;
+    if (!isOwnerAdminEmail(adminUser.email) || !adminUser.emailVerified) {
+      onToast("هذه العملية محصورة بالمالك الإداري ذي البريد الموثّق فقط.", 4000);
+      return;
+    }
     const modalMode = dryRunModal.mode;
     const executablePlans = dryRunModal.plans.filter((p) => isPlanAllowedInModal(modalMode, p));
     if (!executablePlans.length) {
@@ -577,23 +612,54 @@ export function AdminPanel({
     try {
       if (isSingleRemediation) {
         const onlyPlan = executablePlans[0];
-        const res = await executeOneMigrationPlan(onlyPlan, noteToUse);
-        setMigProgress({ done: 1, total: 1 });
-        setMigResultsByTenant((prev) => ({ ...prev, [res.tenantId]: res }));
-        if (res.verification) {
-          setMigVerifyByTenant((prev) => ({
-            ...prev,
-            [res.tenantId]: res.verification as MigrationVerificationResult,
-          }));
+        try {
+          const res = await executeOneMigrationPlan(onlyPlan, noteToUse);
+          setMigProgress({ done: 1, total: 1 });
+          setMigResultsByTenant((prev) => ({ ...prev, [res.tenantId]: res }));
+          if (res.verification) {
+            setMigVerifyByTenant((prev) => ({
+              ...prev,
+              [res.tenantId]: res.verification as MigrationVerificationResult,
+            }));
+          }
+          auditLoadedRef.current = false;
+          await loadCoreData();
+          onToast(
+            res.status === "succeeded"
+              ? `تمت معالجة حالة pending_payment العالقة (${res.workshopName}) ✓ — راجع النتيجة ثم نفّذ التسوية (A4) بعد المراجعة المستقلة.`
+              : res.message,
+            5000
+          );
+        } catch (remErr) {
+          const isMigErr = remErr instanceof MigrationOperationError;
+          const failRes: TenantMigrationExecutionResult = {
+            tenantId: onlyPlan.tenantId,
+            workshopName: onlyPlan.workshopName,
+            email: onlyPlan.email,
+            status: "failed",
+            actionType: onlyPlan.actionType,
+            auditLogId: isMigErr ? remErr.auditLogId : null,
+            beforeState: isMigErr ? remErr.beforeState : "",
+            afterState: isMigErr ? remErr.afterState : "",
+            message: isMigErr
+              ? remErr.message
+              : "تعذر تنفيذ معالجة حالة pending_payment العالقة.",
+            errorCode: isMigErr ? remErr.code : "TRANSACTION_FAILED",
+            retryable: isMigErr ? remErr.retryable : false,
+            verification: isMigErr ? remErr.verification : null,
+            executedAtIso: new Date().toISOString(),
+          };
+          setMigResultsByTenant((prev) => ({ ...prev, [onlyPlan.tenantId]: failRes }));
+          if (failRes.verification) {
+            setMigVerifyByTenant((prev) => ({
+              ...prev,
+              [onlyPlan.tenantId]: failRes.verification as MigrationVerificationResult,
+            }));
+          }
+          auditLoadedRef.current = false;
+          await loadCoreData();
+          onToast(failRes.message, 5200);
         }
-        auditLoadedRef.current = false;
-        await loadCoreData();
-        onToast(
-          res.status === "succeeded"
-            ? `تمت معالجة حالة pending_payment العالقة (${res.workshopName}) ✓ — راجع النتيجة ثم نفّذ التسوية (A4) بعد المراجعة المستقلة.`
-            : res.message,
-          5000
-        );
         return;
       }
 
