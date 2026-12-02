@@ -1,32 +1,112 @@
-import { initializeApp } from "firebase/app";
+import { deleteApp, getApp, getApps, initializeApp, type FirebaseApp } from "firebase/app";
 import { ReCaptchaV3Provider, initializeAppCheck } from "firebase/app-check";
-import { getAuth, GoogleAuthProvider, onAuthStateChanged } from "firebase/auth";
-import { doc, getDocFromServer, getFirestore } from "firebase/firestore";
-import firebaseConfig from "../firebase-applet-config.json";
+import {
+  connectAuthEmulator,
+  getAuth,
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  type Auth,
+} from "firebase/auth";
+import {
+  connectFirestoreEmulator,
+  doc,
+  getDocFromServer,
+  getFirestore,
+} from "firebase/firestore";
+import {
+  FirebaseEnvironmentConfigError,
+  type FirebaseRuntimeConfig,
+} from "./config/firebaseEnv";
+import {
+  appEnvironment,
+  emulatorConfig,
+  firebaseConfig,
+  firebaseEnvironment,
+  getFirebaseAuthConsoleUrl,
+  isProdOverrideInDev,
+  isStagingEnvironment,
+} from "./firebaseConfig";
 
-export const app = initializeApp(firebaseConfig);
+export {
+  appEnvironment,
+  emulatorConfig,
+  firebaseConfig,
+  firebaseEnvironment,
+  getFirebaseAuthConsoleUrl,
+  isProdOverrideInDev,
+  isStagingEnvironment,
+};
+
+/**
+ * F-06: تهيئة أو إعادة استخدام تطبيق Firebase الأساسي مع التحقق الصارم من تطابق projectId.
+ * يرفض فوراً أي محاولة لإعادة استخدام تطبيق مهيّأ مسبقاً بمعرّف مشروع مختلف.
+ */
+export function resolveOrInitializePrimaryApp(
+  config: Readonly<FirebaseRuntimeConfig> = firebaseConfig
+): FirebaseApp {
+  if (getApps().length > 0) {
+    const existingApp = getApp();
+    const existingProjectId = (existingApp.options.projectId || "").trim().toLowerCase();
+    const expectedProjectId = config.projectId.trim().toLowerCase();
+    if (!existingProjectId || existingProjectId !== expectedProjectId) {
+      throw new FirebaseEnvironmentConfigError(
+        "FIREBASE_APP_PROJECT_MISMATCH",
+        `تم رفض إعادة استخدام Firebase App: معرّف المشروع المهيّأ مسبقاً (${existingApp.options.projectId || "فارغ"}) لا يطابق البيئة النشطة (${config.projectId}).`
+      );
+    }
+    return existingApp;
+  }
+  return initializeApp(config);
+}
+
+export const app: FirebaseApp = resolveOrInitializePrimaryApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
+
+// F-01: عند تشغيل التطوير المحلي على المحاكي، تُربط Firestore وAuth تلقائياً بالمحاكي المحلي حصراً
+if (emulatorConfig) {
+  connectFirestoreEmulator(db, emulatorConfig.host, emulatorConfig.firestorePort);
+  connectAuthEmulator(auth, emulatorConfig.authUrl, { disableWarnings: false });
+}
+
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: "select_account" });
 
+/**
+ * إنشاء جلسة مصادقة ثانوية معزولة (تُستخدم لإنشاء حساب ورشة من لوحة المدير دون تغيير جلسة المدير)
+ * باستخدام نفس التهيئة المركزية والبيئة النشطة (بما في ذلك ربط Auth Emulator عند التطوير المحلي).
+ */
+export function createSecondaryAuthSession(name: string): {
+  secondaryApp: FirebaseApp;
+  secondaryAuth: Auth;
+  cleanup: () => Promise<void>;
+} {
+  const secondaryApp = initializeApp(firebaseConfig, name);
+  const secondaryAuth = getAuth(secondaryApp);
+  if (emulatorConfig) {
+    connectAuthEmulator(secondaryAuth, emulatorConfig.authUrl, { disableWarnings: false });
+  }
+  return {
+    secondaryApp,
+    secondaryAuth,
+    cleanup: async () => {
+      await deleteApp(secondaryApp);
+    },
+  };
+}
+
 // تهيئة Firebase App Check بشكل آمن ومجاني ضمن خطة Spark:
-// - اختياري تماماً في التطوير المحلي (يدعم VITE_APPCHECK_DEBUG_TOKEN أثناء DEV فقط)
-// - جاهز للإنتاج عبر مفتاح reCAPTCHA v3 العام (VITE_RECAPTCHA_V3_SITE_KEY) دون تخزين أي أسرار في الواجهة
-// - ملاحظة: لا يصبح App Check فعّالاً فعلياً على الخادم إلا بعد تسجيل المفتاح وتفعيل Enforcement من Firebase Console
+// - F-06: يقرأ مفتاح reCAPTCHA v3 العام حصراً من firebaseConfig.recaptchaSiteKey بعد التحقق المركزي
+// - يُعطّل تلقائياً في وضع المحاكي المحلي لمنع أي اتصال بخدمات الإنتاج
+// - لا يفعّل Enforcement تلقائياً؛ التفعيل الإلزامي يتم فقط من Firebase Console بعد التحقق الكامل في Staging المستقل
 export type AppCheckMode = "active" | "debug" | "disabled";
 
 let appCheckInitialized = false;
 let resolvedAppCheckMode: AppCheckMode = "disabled";
 
-if (typeof window !== "undefined") {
+if (typeof window !== "undefined" && !emulatorConfig) {
   const isDev = Boolean(import.meta.env?.DEV);
-  const envSiteKey = (import.meta.env?.VITE_RECAPTCHA_V3_SITE_KEY as string | undefined) || "";
-  const cfgSiteKey =
-    typeof (firebaseConfig as { recaptchaSiteKey?: unknown }).recaptchaSiteKey === "string"
-      ? ((firebaseConfig as { recaptchaSiteKey?: string }).recaptchaSiteKey as string)
-      : "";
-  const siteKey = (envSiteKey || cfgSiteKey).trim();
+  const siteKey = (firebaseConfig.recaptchaSiteKey || "").trim();
 
   const rawDebugToken = isDev
     ? ((import.meta.env?.VITE_APPCHECK_DEBUG_TOKEN as string | undefined) || "").trim()

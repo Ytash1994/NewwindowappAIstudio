@@ -1,9 +1,7 @@
-import { deleteApp, initializeApp } from "firebase/app";
 import {
   EmailAuthProvider,
   confirmPasswordReset,
   createUserWithEmailAndPassword,
-  getAuth,
   linkWithCredential,
   reauthenticateWithCredential,
   reauthenticateWithPopup,
@@ -31,9 +29,15 @@ import {
   where,
   type Firestore,
 } from "firebase/firestore";
-import firebaseConfig from "../../firebase-applet-config.json";
 import { BUILTIN_TYPE_NAMES } from "../engine/calc";
-import { auth, db, googleProvider, handleFirestoreError, OperationType } from "../firebase";
+import {
+  auth,
+  createSecondaryAuthSession,
+  db,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+} from "../firebase";
 import type { AppState, SavedProject } from "../types";
 import {
   BLUEPRINT_LIMITS,
@@ -2046,10 +2050,10 @@ export async function adminCreateWorkshopAccount(
   const cleanEmail = sanitizeStr(params.email, BLUEPRINT_LIMITS.emailMax).toLowerCase();
   const cleanName = sanitizeStr(params.workshopName, BLUEPRINT_LIMITS.nameMax) || "ورشة جديدة";
   const secondaryName = `admin_create_${Date.now()}`;
-  const secondaryApp = initializeApp(firebaseConfig, secondaryName);
+  const secondarySession = createSecondaryAuthSession(secondaryName);
 
   try {
-    const secAuth = getAuth(secondaryApp);
+    const secAuth = secondarySession.secondaryAuth;
     secAuth.languageCode = "ar";
     const cred = await createUserWithEmailAndPassword(secAuth, cleanEmail, params.password);
     await updateProfile(cred.user, { displayName: cleanName });
@@ -2061,7 +2065,7 @@ export async function adminCreateWorkshopAccount(
 
     const newUid = cred.user.uid;
     await signOut(secAuth);
-    await deleteApp(secondaryApp);
+    await secondarySession.cleanup();
 
     await writeAuditLog(
       adminUser,
@@ -2073,7 +2077,7 @@ export async function adminCreateWorkshopAccount(
     return { uid: newUid, email: cleanEmail };
   } catch (err) {
     try {
-      await deleteApp(secondaryApp);
+      await secondarySession.cleanup();
     } catch {
       // تجاهل أخطاء التنظيف
     }

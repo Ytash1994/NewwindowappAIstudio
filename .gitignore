@@ -1,8 +1,14 @@
 node_modules/
 build/
 dist/
+dist-staging/
+dev-dist/
+.aistudio/
 coverage/
 .DS_Store
 *.log
 .env*
 !.env.example
+!.env.staging.example
+/tmp/
+/workspace/

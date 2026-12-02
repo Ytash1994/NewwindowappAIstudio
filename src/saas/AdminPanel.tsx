@@ -28,7 +28,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import firebaseConfig from "../../firebase-applet-config.json";
+import { getFirebaseAuthConsoleUrl } from "../firebase";
 import {
   BILLING_CYCLE_LABELS,
   DEFAULT_EXTRA_TYPES_PACK_PRICE_JOD,
@@ -986,7 +986,7 @@ export function AdminPanel({
     }
   };
 
-  const firebaseAuthConsoleUrl = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/users`;
+  const firebaseAuthConsoleUrl = getFirebaseAuthConsoleUrl();
 
   const fmtDate = (ms: number | null) => {
     if (!ms) return "—";

@@ -5,13 +5,17 @@
   "type": "module",
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
+    "dev:staging": "vite --mode staging --port=3000 --host=0.0.0.0",
     "build": "vite build",
+    "build:staging": "tsx scripts/build-staging.ts",
+    "deploy:staging": "tsx scripts/deploy-staging.ts",
     "preview": "vite preview --port=3000 --host=0.0.0.0",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
     "rules:lint": "eslint firestore.rules",
     "test:calc": "tsx tests/calc.regression.test.ts",
     "test:security": "tsx tests/security.logic.test.ts",
+    "test:staging:isolation": "tsx tests/staging.isolation.test.ts",
     "test:rules:emulator": "firebase emulators:exec --only firestore \"tsx tests/firestore.rules.emulator.test.ts\"",
     "test:rules:direct": "tsx tests/firestore.rules.emulator.test.ts"
   },
