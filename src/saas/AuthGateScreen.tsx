@@ -3,6 +3,7 @@ import {
   Check,
   Eye,
   EyeOff,
+  FileText,
   KeyRound,
   Lock,
   LogIn,
@@ -14,6 +15,7 @@ import {
 } from "lucide-react";
 import appIconUrl from "../assets/app-icon.png";
 import { PWAInstallButton } from "../components/PWAInstallButton";
+import { TermsModal } from "../components/TermsModal";
 import { TutorialVideoModal } from "../components/TutorialVideoModal";
 import { DEFAULT_PLANS, DEFAULT_WHATSAPP_PHONE, normalizeJordanWhatsApp } from "./types";
 import type { PlatformConfig, SubscriptionPlan } from "./types";
@@ -62,6 +64,7 @@ export function AuthGateScreen({
   const [resetSentMsg, setResetSentMsg] = useState("");
   const [resendCooldown, setResendCooldown] = useState(0);
   const [videoOpen, setVideoOpen] = useState(false);
+  const [termsOpen, setTermsOpen] = useState(false);
 
   React.useEffect(() => {
     if (resendCooldown <= 0) return;
@@ -309,6 +312,20 @@ export function AuthGateScreen({
             </label>
           )}
 
+          {mode !== "forgot" && (
+            <p className="m-0 text-xs opacity-80 leading-relaxed">
+              {mode === "register" ? "بإنشائك للحساب" : "بتسجيل الدخول"} فإنك توافق على{" "}
+              <button
+                type="button"
+                className="saas-link-btn inline font-bold underline"
+                onClick={() => setTermsOpen(true)}
+              >
+                شروط الاستخدام وإخلاء المسؤولية الفنية وسياسة الخصوصية
+              </button>
+              .
+            </p>
+          )}
+
           <button
             type="submit"
             className="btn p full"
@@ -406,19 +423,30 @@ export function AuthGateScreen({
             <Lock className="ico-sm" aria-hidden="true" />
             <span>حساب كل ورشة ومشاريعها معزولة ومحمية بالكامل.</span>
           </div>
-          <a
-            href={`https://wa.me/${waNum}`}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="btn sm g"
-          >
-            <MessageCircle className="ico-sm" aria-hidden="true" />
-            <span>تواصل للتفعيل واتساب ({config.whatsappPhone || DEFAULT_WHATSAPP_PHONE})</span>
-          </a>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => setTermsOpen(true)}
+            >
+              <FileText className="ico-sm" aria-hidden="true" />
+              <span>شروط الاستخدام وإخلاء المسؤولية</span>
+            </button>
+            <a
+              href={`https://wa.me/${waNum}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn sm g"
+            >
+              <MessageCircle className="ico-sm" aria-hidden="true" />
+              <span>تواصل للتفعيل واتساب ({config.whatsappPhone || DEFAULT_WHATSAPP_PHONE})</span>
+            </a>
+          </div>
         </div>
       </div>
 
       <TutorialVideoModal open={videoOpen} onClose={() => setVideoOpen(false)} />
+      <TermsModal open={termsOpen} onClose={() => setTermsOpen(false)} config={config} />
     </div>
   );
 }

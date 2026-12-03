@@ -5,6 +5,7 @@ import {
   Clock,
   Copy,
   CreditCard,
+  FileText,
   KeyRound,
   Lock,
   LogOut,
@@ -14,6 +15,7 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
+import { TermsModal } from "../components/TermsModal";
 import {
   BILLING_CYCLE_LABELS,
   DEFAULT_PLANS,
@@ -97,6 +99,7 @@ export function SubscriptionModal({
   const [passwordLinkedNow, setPasswordLinkedNow] = useState(false);
   const [waReadyAfterSubmit, setWaReadyAfterSubmit] = useState(false);
   const [addonWaReadyAfterSubmit, setAddonWaReadyAfterSubmit] = useState(false);
+  const [termsOpen, setTermsOpen] = useState(false);
   // حراس تزامن فوريون لمنع النقر المزدوج السريع قبل إعادة تصيير React
   const subInFlightRef = useRef(false);
   const addonInFlightRef = useRef(false);
@@ -921,10 +924,16 @@ export function SubscriptionModal({
       )}
 
       <div className="saas-sub-footer">
-        <button type="button" className="btn sm r" onClick={() => void onSignOut()}>
-          <LogOut className="ico-xs" aria-hidden="true" />
-          <span>تسجيل الخروج</span>
-        </button>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button type="button" className="btn sm r" onClick={() => void onSignOut()}>
+            <LogOut className="ico-xs" aria-hidden="true" />
+            <span>تسجيل الخروج</span>
+          </button>
+          <button type="button" className="btn sm" onClick={() => setTermsOpen(true)}>
+            <FileText className="ico-xs" aria-hidden="true" />
+            <span>شروط الاستخدام وإخلاء المسؤولية</span>
+          </button>
+        </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           {onRefreshAccount && (
             <button
@@ -944,6 +953,7 @@ export function SubscriptionModal({
           )}
         </div>
       </div>
+      <TermsModal open={termsOpen} onClose={() => setTermsOpen(false)} config={config} />
     </div>
   );
 

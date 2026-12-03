@@ -156,6 +156,7 @@ import type { XlsxSettingsConfig } from "./export/xlsx";
 import { parseImportedWorkbook, readXlsxSheets } from "./export/xlsxImport";
 import type { ParsedWorkbook } from "./export/xlsxImport";
 import { buildPdf } from "./export/pdf";
+import { TermsModal } from "./components/TermsModal";
 import type {
   AppState,
   PendingMode,
@@ -479,6 +480,7 @@ export default function App() {
   const [subModalOpen, setSubModalOpen] = useState(false);
   const [adminPanelOpen, setAdminPanelOpen] = useState(false);
   const [tutorialVideoOpen, setTutorialVideoOpen] = useState(false);
+  const [termsModalOpen, setTermsModalOpen] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const [emailVerifiedFlag, setEmailVerifiedFlag] = useState(false);
@@ -4448,6 +4450,16 @@ export default function App() {
                 <button
                   type="button"
                   className="saas-pill-btn"
+                  title="شروط الاستخدام وإخلاء المسؤولية"
+                  aria-label="شروط الاستخدام وإخلاء المسؤولية"
+                  onClick={() => setTermsModalOpen(true)}
+                >
+                  <FileText className="ico-xs" aria-hidden="true" />
+                  <span>الشروط</span>
+                </button>
+                <button
+                  type="button"
+                  className="saas-pill-btn"
                   title="تسجيل الخروج"
                   aria-label="تسجيل الخروج"
                   onClick={() => void handleSignOut()}
@@ -6451,6 +6463,37 @@ export default function App() {
             )}
           </section>
         )}
+
+        <footer
+          style={{
+            marginTop: 18,
+            padding: "10px 12px",
+            borderRadius: 12,
+            border: "1px solid var(--bd)",
+            background: "var(--card)",
+            fontSize: 12,
+            lineHeight: 1.6,
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            opacity: 0.88,
+          }}
+        >
+          <span>
+            <b>تنبيه فني:</b> يُرجى مراجعة وتدقيق مقاسات القص والزجاج من قِبل الفني قبل القص الفعلي.
+          </span>
+          <button
+            type="button"
+            className="btn sm"
+            style={{ width: "auto", margin: 0, padding: "4px 10px", fontSize: 12 }}
+            onClick={() => setTermsModalOpen(true)}
+          >
+            <FileText className="ico-xs" aria-hidden="true" />
+            <span>شروط الاستخدام وإخلاء المسؤولية</span>
+          </button>
+        </footer>
       </main>
 
       {/* الشريط السفلي */}
@@ -7564,6 +7607,12 @@ export default function App() {
       <TutorialVideoModal
         open={tutorialVideoOpen}
         onClose={() => setTutorialVideoOpen(false)}
+      />
+
+      <TermsModal
+        open={termsModalOpen}
+        onClose={() => setTermsModalOpen(false)}
+        config={platformConfig}
       />
 
       <OfflineIndicator />

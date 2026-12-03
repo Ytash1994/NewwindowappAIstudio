@@ -325,22 +325,34 @@ async function seedDefaultsIfMissing(adminUid: string): Promise<void> {
         updatedAt: serverTimestamp(),
       });
     } else {
-      // تنظيف أي حقول حساسة قديمة (expiryWebhookUrl / adminAlertEmail) أو تثبيت مدة التجربة على 7 أيام
+      // تنظيف أي حقول حساسة قديمة أو ترقية بيانات كليك الافتراضية القديمة تلقائياً
       const existingData = cfgSnap.data() as Record<string, unknown>;
+      const rawAlias = sanitizeStr(String(existingData.cliqAlias || ""), 100);
+      const rawBank = sanitizeStr(String(existingData.cliqBankName || ""), 100);
+      const rawHolder = sanitizeStr(String(existingData.cliqHolderName || ""), 120);
+      const isLegacyAlias = !rawAlias || rawAlias === "يُطلب عبر واتساب قبل التحويل";
+      const isLegacyBank = !rawBank || rawBank === "تحويل فوري عبر كليك (CliQ)";
+      const isLegacyHolder = !rawHolder || rawHolder === "إدارة شُبَّاكِي";
+
       if (
         "expiryWebhookUrl" in existingData ||
         "adminAlertEmail" in existingData ||
-        existingData.trialDaysDefault !== DEFAULT_TRIAL_DAYS
+        existingData.trialDaysDefault !== DEFAULT_TRIAL_DAYS ||
+        isLegacyAlias ||
+        isLegacyBank ||
+        isLegacyHolder
       ) {
         await setDoc(cfgRef, {
           whatsappPhone:
             sanitizeStr(String(existingData.whatsappPhone || ""), BLUEPRINT_LIMITS.phoneMax) ||
             DEFAULT_PLATFORM_CONFIG.whatsappPhone,
-          cliqAlias: sanitizeStr(String(existingData.cliqAlias || ""), 100),
-          cliqBankName: sanitizeStr(String(existingData.cliqBankName || ""), 100),
-          cliqHolderName: sanitizeStr(String(existingData.cliqHolderName || ""), 120),
+          cliqAlias: isLegacyAlias ? DEFAULT_PLATFORM_CONFIG.cliqAlias : rawAlias,
+          cliqBankName: isLegacyBank ? DEFAULT_PLATFORM_CONFIG.cliqBankName : rawBank,
+          cliqHolderName: isLegacyHolder ? DEFAULT_PLATFORM_CONFIG.cliqHolderName : rawHolder,
           trialDaysDefault: DEFAULT_TRIAL_DAYS,
-          supportNote: sanitizeStr(String(existingData.supportNote || ""), BLUEPRINT_LIMITS.adminNoteMax),
+          supportNote:
+            sanitizeStr(String(existingData.supportNote || ""), BLUEPRINT_LIMITS.adminNoteMax) ||
+            DEFAULT_PLATFORM_CONFIG.supportNote,
           updatedBy: adminUid,
           updatedAt: serverTimestamp(),
         });
@@ -415,13 +427,25 @@ export async function fetchPlatformConfig(force = false): Promise<PlatformConfig
     const cfg: PlatformConfig = snap.exists()
       ? (() => {
           const d = snap.data() as Partial<PlatformConfig>;
+          const rawAlias = (d.cliqAlias || "").trim();
+          const rawBank = (d.cliqBankName || "").trim();
+          const rawHolder = (d.cliqHolderName || "").trim();
           return {
             whatsappPhone: d.whatsappPhone || DEFAULT_PLATFORM_CONFIG.whatsappPhone,
-            cliqAlias: d.cliqAlias || "",
-            cliqBankName: d.cliqBankName || "",
-            cliqHolderName: d.cliqHolderName || "",
+            cliqAlias:
+              !rawAlias || rawAlias === "يُطلب عبر واتساب قبل التحويل"
+                ? DEFAULT_PLATFORM_CONFIG.cliqAlias
+                : rawAlias,
+            cliqBankName:
+              !rawBank || rawBank === "تحويل فوري عبر كليك (CliQ)"
+                ? DEFAULT_PLATFORM_CONFIG.cliqBankName
+                : rawBank,
+            cliqHolderName:
+              !rawHolder || rawHolder === "إدارة شُبَّاكِي"
+                ? DEFAULT_PLATFORM_CONFIG.cliqHolderName
+                : rawHolder,
             trialDaysDefault: DEFAULT_TRIAL_DAYS,
-            supportNote: d.supportNote || "",
+            supportNote: d.supportNote || DEFAULT_PLATFORM_CONFIG.supportNote,
             updatedBy: d.updatedBy || "system",
             updatedAt: d.updatedAt ?? null,
           };

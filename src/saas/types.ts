@@ -164,9 +164,9 @@ export const EXPIRY_WARNING_MS = 2 * 86400000; // أقل من يومين (48 س�
 
 export const DEFAULT_PLATFORM_CONFIG: PlatformConfig = {
   whatsappPhone: DEFAULT_WHATSAPP_PHONE,
-  cliqAlias: "يُطلب عبر واتساب قبل التحويل",
-  cliqBankName: "تحويل فوري عبر كليك (CliQ)",
-  cliqHolderName: "إدارة شُبَّاكِي",
+  cliqAlias: "YTSH",
+  cliqBankName: "البنك العربي",
+  cliqHolderName: "يزن عبدالمنعم طشطوش",
   trialDaysDefault: DEFAULT_TRIAL_DAYS,
   supportNote: "بعد التحويل عبر كليك أرسل صورة الحوالة وبريد حسابك على الواتساب ليتم التفعيل فوراً.",
   updatedBy: "system",
