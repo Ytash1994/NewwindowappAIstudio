@@ -898,9 +898,14 @@ export function AdminPanel({
   };
 
   const handleSaveConfig = async () => {
+    const cleanPhone = cfgDraft.whatsappPhone.trim();
+    if (cleanPhone.length < 5) {
+      onToast("رقم واتساب التفعيل يجب أن يحتوي على 5 أرقام على الأقل", 3500);
+      return;
+    }
     setBusyId("cfg");
     try {
-      await adminSavePlatformConfig(adminUser, cfgDraft);
+      await adminSavePlatformConfig(adminUser, { ...cfgDraft, whatsappPhone: cleanPhone });
       auditLoadedRef.current = false;
       await onPlatformDataChanged?.();
       onToast("تم حفظ إعدادات كليك وواتساب ✓");

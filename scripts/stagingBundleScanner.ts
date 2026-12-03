@@ -3,7 +3,7 @@ import path from "node:path";
 import {
   FirebaseEnvironmentConfigError,
   type FirebaseRuntimeConfig,
-} from "../src/config/firebaseEnv";
+} from "../src/config/firebaseEnv.ts";
 
 export interface ForbiddenProductionLiteral {
   label: string;

@@ -10,11 +10,11 @@ import {
   buildForbiddenProductionLiterals,
   scanOutputDirectoryForProductionLeakage,
   scanTextForProductionLeakage,
-} from './scripts/stagingBundleScanner';
+} from './scripts/stagingBundleScanner.ts';
 import {
   assertSafeStagingOutDir,
   safeRemoveStagingOutDir,
-} from './scripts/stagingOutDirGuard';
+} from './scripts/stagingOutDirGuard.ts';
 import {
   assertAllowedAppMode,
   assertNoStagingVarsOutsideStagingMode,
@@ -26,7 +26,7 @@ import {
   type FirebaseRuntimeConfig,
   type ProductionFingerprintSet,
   validateFirebaseConfig,
-} from './src/config/firebaseEnv';
+} from './src/config/firebaseEnv.ts';
 
 function readProductionConfigFile(rootDir: string): Readonly<FirebaseRuntimeConfig> {
   const prodConfigPath = path.resolve(rootDir, 'firebase-applet-config.json');
@@ -176,7 +176,7 @@ function createStagingPostBuildLeakageGuardPlugin(params: {
 }
 
 export default defineConfig(async ({mode, command, isPreview}) => {
-  const rootDir = __dirname;
+  const rootDir = import.meta.dirname;
 
   // NEW-01: التحقق الصارم من قائمة الأوضاع المسموحة فقط (development / staging / production)
   // يرفض أي وضع غير معروف (مثل dev / stag / local / qa / preview) قبل أي تحميل أو اتصال.
@@ -270,8 +270,6 @@ export default defineConfig(async ({mode, command, isPreview}) => {
     }
   }
 
-  let resolvedAssetsOutDir = path.resolve(rootDir, defaultOutDirName);
-
   return {
     define: {
       __SHUBBAKI_PROD_FINGERPRINTS__: JSON.stringify(prodFingerprintsForDefine),
@@ -360,25 +358,7 @@ export default defineConfig(async ({mode, command, isPreview}) => {
           type: 'module',
         },
       }),
-      // Copies src/assets into active outDir (supports --outDir overrides cleanly)
-      ({
-        name: 'copy-unbundled-src-assets',
-        apply: 'build',
-        configResolved(config) {
-          resolvedAssetsOutDir = path.resolve(rootDir, config.build.outDir);
-        },
-        closeBundle(error?: Error): void {
-          if (error) {
-            return;
-          }
-          const srcAssets = path.resolve(rootDir, 'src/assets');
-          const distAssets = path.resolve(resolvedAssetsOutDir, 'src/assets');
-          if (fs.existsSync(resolvedAssetsOutDir) && fs.existsSync(srcAssets)) {
-            fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
-          }
-        },
-      } satisfies Plugin),
-      // F-05: يُنفّذ أخيراً بعد اكتمال VitePWA ونسخ الأصول لفحص كامل مخرجات dist-staging/
+      // F-05: يُنفّذ أخيراً بعد اكتمال VitePWA لفحص كامل مخرجات dist-staging/
       createStagingPostBuildLeakageGuardPlugin({
         isStaging,
         rootDir,
@@ -418,6 +398,13 @@ export default defineConfig(async ({mode, command, isPreview}) => {
       assetsInlineLimit: 10 * 1024 * 1024,
     },
     server: {
+      ...(process.env.NG_ALLOWED_HOSTS
+        ? {
+            allowedHosts: process.env.NG_ALLOWED_HOSTS.split(',')
+              .map((h) => h.trim())
+              .filter(Boolean),
+          }
+        : {}),
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',

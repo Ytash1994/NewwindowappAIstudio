@@ -96,7 +96,7 @@ export function createSecondaryAuthSession(name: string): {
 }
 
 // تهيئة Firebase App Check بشكل آمن ومجاني ضمن خطة Spark:
-// - F-06: يقرأ مفتاح reCAPTCHA v3 العام حصراً من firebaseConfig.recaptchaSiteKey بعد التحقق المركزي
+// - F-06: يقرأ مفتاح reCAPTCHA v3 العام حصراً من firebaseConfig.recaptchaSiteKey بعد التحقق المركزي (يُضبط عبر VITE_RECAPTCHA_V3_SITE_KEY وقت البناء عند الحاجة)
 // - يُعطّل تلقائياً في وضع المحاكي المحلي لمنع أي اتصال بخدمات الإنتاج
 // - لا يفعّل Enforcement تلقائياً؛ التفعيل الإلزامي يتم فقط من Firebase Console بعد التحقق الكامل في Staging المستقل
 export type AppCheckMode = "active" | "debug" | "disabled";
@@ -126,12 +126,10 @@ if (typeof window !== "undefined" && !emulatorConfig) {
       appCheckInitialized = true;
       resolvedAppCheckMode = isDev && rawDebugToken ? "debug" : "active";
     } catch (err) {
-      console.warn("تعذر تهيئة App Check:", err);
+      if (isDev) {
+        console.warn("تعذر تهيئة App Check:", err);
+      }
     }
-  } else if (!isDev) {
-    console.warn(
-      "App Check غير مفعّل بعد: أضف VITE_RECAPTCHA_V3_SITE_KEY (المفتاح العام فقط) قبل البناء وفعّل App Check من Firebase Console."
-    );
   }
 }
 

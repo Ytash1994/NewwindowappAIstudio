@@ -58,6 +58,7 @@ import {
   DEFAULT_PLANS,
   DEFAULT_PLATFORM_CONFIG,
   DEFAULT_WHATSAPP_PHONE,
+  TRIAL_MAX_PROJECTS,
   buildWhatsAppActivationUrl,
   evaluateTenantAccess,
   isOwnerAdminEmail,
@@ -468,6 +469,7 @@ export default function App() {
   const [authError, setAuthError] = useState("");
   const [tenant, setTenant] = useState<TenantAccount | null>(null);
   const [tenantLoaded, setTenantLoaded] = useState(false);
+  const [tenantRetryNonce, setTenantRetryNonce] = useState(0);
   const [plans, setPlans] = useState<SubscriptionPlan[]>(DEFAULT_PLANS);
   const [platformConfig, setPlatformConfig] = useState<PlatformConfig>(DEFAULT_PLATFORM_CONFIG);
   const [myRequests, setMyRequests] = useState<ActivationRequestDoc[]>([]);
@@ -676,7 +678,11 @@ export default function App() {
   const activePlan = useMemo(() => {
     if (isAdminUser) return null;
     if (!tenant || tenant.planId === "trial") return null;
-    return plans.find((p) => p.id === tenant.planId) || null;
+    return (
+      plans.find((p) => p.id === tenant.planId) ||
+      DEFAULT_PLANS.find((p) => p.id === tenant.planId) ||
+      null
+    );
   }, [isAdminUser, tenant, plans]);
 
   // حدود الأنواع المخصصة والعلاقات الجديدة والاستيراد/التصدير حسب الباقة (تغيير الترتيب مسموح دائماً)
@@ -754,6 +760,30 @@ export default function App() {
     });
   }, [authUser, emailVerifiedFlag, specColor, specGlass, specNotes, specPricePerSqm]);
 
+  const formatTenantLoadError = useCallback((err: unknown): string => {
+    let rawMsg = err instanceof Error ? err.message : String(err || "");
+    try {
+      const parsed = JSON.parse(rawMsg) as { error?: string };
+      if (parsed?.error) rawMsg = parsed.error;
+    } catch {
+      // ليست رسالة JSON مهيكلة
+    }
+    const lower = rawMsg.toLowerCase();
+    if (lower.includes("client is offline") || lower.includes("unavailable")) {
+      return "تعذر الاتصال بقاعدة البيانات حالياً. تأكد من اتصالك بالإنترنت ثم اضغط «إعادة المحاولة الآن».";
+    }
+    if (lower.includes("network-request-failed") || lower.includes("network")) {
+      return "تعذر الاتصال بالشبكة أثناء تحميل بيانات الورشة. تحقق من الإنترنت وأعد المحاولة.";
+    }
+    if (lower.includes("permission-denied") || lower.includes("insufficient permissions")) {
+      return "تم رفض الوصول إلى بيانات الحساب من قواعد الأمان. تأكد من توثيق البريد الإلكتروني أو تواصل مع الإدارة.";
+    }
+    if (lower.includes("app-check") || lower.includes("appcheck")) {
+      return "تعذر التحقق من أمان الجلسة حالياً. أعد المحاولة أو حدّث التطبيق.";
+    }
+    return rawMsg || "تعذر تحميل بيانات الورشة والاشتراك.";
+  }, []);
+
   // تهيئة حساب الورشة وجلب الإعدادات والباقات مرة واحدة فقط بعد توثيق البريد (توفير حصة Spark بدون onSnapshot)
   useEffect(() => {
     if (!authUser || !emailVerifiedFlag) return;
@@ -763,6 +793,7 @@ export default function App() {
       pendingSignupProfileRef.current || consumePendingSignupProfile(authUser.uid);
     pendingSignupProfileRef.current = undefined;
 
+    setAuthError("");
     setTenantLoaded(false);
     const ownerAdmin = isOwnerAdminEmail(authUser.email) && Boolean(authUser.emailVerified);
 
@@ -771,6 +802,7 @@ export default function App() {
         if (!active) return;
         setTenant(initialTenant);
         setTenantLoaded(true);
+        setAuthError("");
         const [cfg, pls] = await Promise.all([
           fetchPlatformConfig(),
           fetchPlans(ownerAdmin),
@@ -781,14 +813,15 @@ export default function App() {
       })
       .catch((err) => {
         if (!active) return;
-        setAuthError(err instanceof Error ? err.message : "تعذر تحميل بيانات الحساب");
+        setTenant(null);
+        setAuthError(formatTenantLoadError(err));
         setTenantLoaded(true);
       });
 
     return () => {
       active = false;
     };
-  }, [authUser, emailVerifiedFlag]);
+  }, [authUser, emailVerifiedFlag, tenantRetryNonce, formatTenantLoadError]);
 
   // تحميل المشاريع السحابية مرة واحدة عند فتح الجلسة الفعالة (بدلاً من مستمع onSnapshot مستمر)
   useEffect(() => {
@@ -846,14 +879,22 @@ export default function App() {
     tenant?.pendingAddonRequestId,
   ]);
 
-  // تحديث فوري لحالة الحساب وطلبات التفعيل عند الضغط على «تحديث حالة الحساب» أو بعد تقديم طلب كليك
+  // تحديث فوري لحالة الحساب وطلبات التفعيل وإعدادات كليك/الباقات عند الضغط على «تحديث حالة الحساب» أو بعد تقديم طلب
   const refreshAccountState = useCallback(async () => {
     if (!authUser || !emailVerifiedFlag) return;
     setMyRequestsStatus("loading");
-    const [tenantRes, reqsRes] = await Promise.allSettled([
+    const [tenantRes, reqsRes, cfgRes, plansRes] = await Promise.allSettled([
       fetchTenant(authUser.uid),
       fetchMyActivationRequestsStrict(authUser.uid),
+      fetchPlatformConfig(true),
+      fetchPlans(isAdminUser, true),
     ]);
+    if (cfgRes.status === "fulfilled") {
+      setPlatformConfig(cfgRes.value);
+    }
+    if (plansRes.status === "fulfilled") {
+      setPlans(plansRes.value);
+    }
     if (tenantRes.status === "fulfilled" && tenantRes.value) {
       const freshTenant = tenantRes.value;
       setTenant(freshTenant);
@@ -875,7 +916,7 @@ export default function App() {
     } else {
       setMyRequestsStatus("error");
     }
-  }, [authUser, emailVerifiedFlag, serverOffsetMs]);
+  }, [authUser, emailVerifiedFlag, isAdminUser, serverOffsetMs]);
 
   const refreshPlatformData = useCallback(async () => {
     const [cfg, pls] = await Promise.all([
@@ -893,29 +934,45 @@ export default function App() {
 
   const mapAuthError = useCallback((err: unknown): string => {
     const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes("popup-closed-by-user")) {
+    const lower = msg.toLowerCase();
+    if (lower.includes("popup-closed-by-user")) {
       return "تم إغلاق نافذة تسجيل الدخول قبل إتمام العملية.";
     }
-    if (msg.includes("email-already-in-use")) {
+    if (lower.includes("popup-blocked")) {
+      return "منع المتصفح فتح نافذة تسجيل الدخول بحساب Google. اسمح بالنوافذ المنبثقة أو استخدم البريد الإلكتروني وكلمة المرور.";
+    }
+    if (
+      lower.includes("operation-not-supported-in-this-environment") ||
+      lower.includes("disallowed_useragent")
+    ) {
+      return "المتصفح الداخلي للتطبيق لا يدعم تسجيل الدخول السريع عبر Google. افتح الرابط في Chrome أو Safari، أو سجّل الدخول بالبريد الإلكتروني وكلمة المرور.";
+    }
+    if (lower.includes("unauthorized-domain")) {
+      return "هذا النطاق غير مضاف في قائمة النطاقات المصرح بها في إعدادات المصادقة.";
+    }
+    if (lower.includes("network-request-failed")) {
+      return "تعذر الاتصال بالخادم، تحقق من اتصال الإنترنت ثم أعد المحاولة.";
+    }
+    if (lower.includes("email-already-in-use")) {
       return "هذا البريد الإلكتروني مسجل مسبقاً. اختر «تسجيل الدخول» أو استخدم استعادة كلمة المرور.";
     }
     if (
-      msg.includes("invalid-credential") ||
-      msg.includes("wrong-password") ||
-      msg.includes("user-not-found")
+      lower.includes("invalid-credential") ||
+      lower.includes("wrong-password") ||
+      lower.includes("user-not-found")
     ) {
       return "البريد الإلكتروني أو كلمة المرور غير صحيحة.";
     }
-    if (msg.includes("invalid-email")) {
+    if (lower.includes("invalid-email")) {
       return "صيغة البريد الإلكتروني غير صحيحة.";
     }
-    if (msg.includes("weak-password")) {
+    if (lower.includes("weak-password")) {
       return "كلمة المرور ضعيفة، يرجى استخدام 6 أحرف على الأقل.";
     }
-    if (msg.includes("too-many-requests")) {
+    if (lower.includes("too-many-requests")) {
       return "محاولات كثيرة جداً، يرجى الانتظار قليلاً ثم المحاولة مرة أخرى.";
     }
-    if (msg.includes("operation-not-allowed")) {
+    if (lower.includes("operation-not-allowed")) {
       return "خدمة التسجيل بالبريد الإلكتروني وكلمة المرور غير مفعّلة حالياً من إعدادات المنصة. يُرجى المحاولة بحساب جوجل أو التواصل مع إدارة المنصة.";
     }
     return "تعذر إتمام العملية، يرجى المحاولة مرة أخرى.";
@@ -1041,11 +1098,14 @@ export default function App() {
               busy: false,
             });
           });
+      } else if (sp.has("resetSentAt")) {
+        window.history.replaceState({}, "", window.location.pathname);
+        toast("إذا أكملت تعيين كلمة المرور الجديدة، يمكنك الآن تسجيل الدخول بها ✓", 4800);
       }
     } catch {
       // ignore malformed URL params
     }
-  }, []);
+  }, [toast]);
 
   const handleForgotPassword = useCallback(
     async (email: string): Promise<boolean> => {
@@ -1849,14 +1909,25 @@ export default function App() {
     void _ignored;
 
     const existing = projects.find((p) => p.name === name);
+    const effectiveMaxProjects =
+      tenant?.planId === "trial"
+        ? TRIAL_MAX_PROJECTS
+        : activePlan
+          ? activePlan.maxProjects
+          : -1;
+    const effectiveProjectCount = Math.max(projects.length, tenant?.projectCount ?? 0);
     if (
       !existing &&
       !isAdminUser &&
-      activePlan &&
-      activePlan.maxProjects >= 0 &&
-      projects.length >= activePlan.maxProjects
+      effectiveMaxProjects >= 0 &&
+      effectiveProjectCount >= effectiveMaxProjects
     ) {
-      toast(`وصلت للحد الأقصى للمشاريع في باقتك (${activePlan.maxProjects} مشروع). قم بترقية الباقة.`, 4000);
+      toast(
+        tenant?.planId === "trial"
+          ? `وصلت للحد الأقصى للمشاريع في الفترة التجريبية (${effectiveMaxProjects} مشروعاً). قم بتفعيل باقة مدفوعة لحفظ المزيد.`
+          : `وصلت للحد الأقصى للمشاريع في باقتك (${effectiveMaxProjects} مشروع). قم بترقية الباقة.`,
+        4200
+      );
       setSubModalOpen(true);
       return;
     }
@@ -3350,6 +3421,8 @@ export default function App() {
   };
 
   const handleBackupFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
     if (!canExportFiles) {
       toast(
         "استيراد الأنواع والعلاقات من ملف غير متاح في الفترة التجريبية أو الباقة الأساسية. قم بالترقية للباقة الاحترافية.",
@@ -3358,7 +3431,6 @@ export default function App() {
       setSubModalOpen(true);
       return;
     }
-    const f = e.target.files?.[0];
     if (!f) return;
     if (f.size > 3e6) {
       toast("الملف كبير جداً", 4000);
@@ -3369,7 +3441,6 @@ export default function App() {
       let o: {
         app?: string;
         project?: string;
-        projects?: unknown[];
         data?: Record<string, unknown>;
       } | null = null;
       try {
@@ -3381,16 +3452,21 @@ export default function App() {
         toast("هذا الملف ليس نسخة احتياطية من التطبيق", 4000);
         return;
       }
-      const dataObj = o.data;
-      const importedProjects = Array.isArray(o.projects) ? o.projects : null;
+      const cleanDataObj: Record<string, unknown> = {};
+      Object.entries(o.data).forEach(([k, v]) => {
+        if (k !== "__proto__" && k !== "constructor" && k !== "prototype") {
+          cleanDataObj[k] = v;
+        }
+      });
       const importedProjectName = typeof o.project === "string" ? clean(o.project).trim() : "";
       setConfirmDlg({
         title: "استعادة النسخة الاحتياطية",
-        message: "سيتم استبدال أنواعك وعلاقاتك ومشاريعك الحالية بالنسخة المحفوظة. هل تريد المتابعة؟",
+        message:
+          "سيتم استعادة الأنواع والعلاقات والقياسات الحالية من النسخة الاحتياطية (مع بقاء مشاريعك السحابية المحفوظة بأمان، ويمكنك حفظ المستعاد كمشروع سحابي). هل تريد المتابعة؟",
         confirmLabel: "استعادة",
         onConfirm: () => {
           try {
-            const restored = hydrateState(dataObj);
+            const restored = hydrateState(cleanDataObj);
             if (planLimits.maxCustomTypes >= 0 && restored.utypes.length > planLimits.maxCustomTypes) {
               toast(
                 `النسخة تحتوي على ${restored.utypes.length} أنواع مخصصة، بينما حد باقتك الحالية هو ${planLimits.maxCustomTypes}. قم بترقية الباقة أولاً.`,
@@ -3418,20 +3494,7 @@ export default function App() {
             setNegHighlightedRows(new WeakSet());
             setState(restored);
             setPjName(importedProjectName);
-            if (importedProjects) {
-              const validProjects = importedProjects.filter(
-                (p): p is SavedProject =>
-                  Boolean(
-                    p &&
-                      typeof p === "object" &&
-                      (p as SavedProject).id &&
-                      (p as SavedProject).name &&
-                      (p as SavedProject).data
-                  )
-              );
-              setProjects(validProjects);
-            }
-            toast("تمت استعادة النسخة الاحتياطية بنجاح ✓", 3000);
+            toast("تمت استعادة النسخة الاحتياطية في مساحة العمل بنجاح ✓", 3400);
           } catch {
             toast("تعذّرت الاستعادة");
           }
@@ -4200,7 +4263,43 @@ export default function App() {
     );
   }
 
-  if (tenant && !tenantAccess.allowed) {
+  if (!tenant) {
+    return (
+      <>
+        {showSplash && <Splash onDone={() => setShowSplash(false)} />}
+        <div className="saas-gate-wrap" dir="rtl">
+          <div className="saas-gate-card">
+            <h2>تعذر تحميل بيانات الورشة والاشتراك</h2>
+            <p className="saas-gate-sub">
+              لضمان حماية حسابك وصلاحية الاشتراك، لا يمكن فتح الحاسبة قبل التحقق من بيانات الورشة. تأكد من الاتصال بالإنترنت ثم أعد المحاولة.
+            </p>
+            {authError && <div className="saas-err-box">{authError}</div>}
+            <div className="saas-action-stack">
+              <button
+                type="button"
+                className="btn p full"
+                onClick={() => setTenantRetryNonce((n) => n + 1)}
+              >
+                إعادة المحاولة الآن
+              </button>
+              <button
+                type="button"
+                className="btn sm r full"
+                onClick={() => void handleSignOut()}
+              >
+                تسجيل الخروج
+              </button>
+            </div>
+          </div>
+        </div>
+        <div id="toast" role="status" aria-live="polite" className={toastOn ? "on" : ""}>
+          {toastMsg}
+        </div>
+      </>
+    );
+  }
+
+  if (!tenantAccess.allowed) {
     return (
       <>
         <SubscriptionModal
@@ -4537,7 +4636,7 @@ export default function App() {
                             <div className="proj-item-info">
                               <b>{pj.name}</b>
                               <small>
-                                {pj.data.type} · {winCnt} شباك · {pj.updatedAt.slice(0, 10)}
+                                {pj.data.type} · {winCnt} شباك · {String(pj.updatedAt || "").slice(0, 10)}
                               </small>
                             </div>
                             <div className="proj-item-acts">

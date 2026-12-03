@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { FirebaseEnvironmentConfigError } from "../src/config/firebaseEnv";
+import { FirebaseEnvironmentConfigError } from "../src/config/firebaseEnv.ts";
 
 const PROTECTED_PROJECT_ENTRIES = new Set([
   ".",

@@ -95,6 +95,8 @@ export function SubscriptionModal({
   const [confirmNewPass, setConfirmNewPass] = useState("");
   const [passBusy, setPassBusy] = useState(false);
   const [passwordLinkedNow, setPasswordLinkedNow] = useState(false);
+  const [waReadyAfterSubmit, setWaReadyAfterSubmit] = useState(false);
+  const [addonWaReadyAfterSubmit, setAddonWaReadyAfterSubmit] = useState(false);
   // حراس تزامن فوريون لمنع النقر المزدوج السريع قبل إعادة تصيير React
   const subInFlightRef = useRef(false);
   const addonInFlightRef = useRef(false);
@@ -202,18 +204,19 @@ export function SubscriptionModal({
     }
   };
 
-  const handleRequestExtraTypesAddon = async () => {
-    if (addonInFlightRef.current || submittingAddon) return;
+  const handleRequestExtraTypesAddon = async (): Promise<boolean> => {
+    if (addonInFlightRef.current || submittingAddon) return false;
     if (lockState.addonLocked) {
       onToast(
         lockState.addonReason ||
           "لديك طلب حزمة أنواع إضافية قيد المراجعة الإدارية حالياً.",
         3800
       );
-      return;
+      return false;
     }
     addonInFlightRef.current = true;
     setSubmittingAddon(true);
+    setAddonWaReadyAfterSubmit(false);
     try {
       await submitActivationRequest(user, {
         workshopName: workshopName.trim() || tenant.workshopName || "ورشتي",
@@ -228,11 +231,14 @@ export function SubscriptionModal({
         addonPriceJod: currentLimits.extraTypesPackPriceJod,
       });
       setAddonNote("");
+      setAddonWaReadyAfterSubmit(true);
       await onRefreshAccount?.();
       onToast("تم تسجيل طلب حزمة الأنواع الإضافية بنجاح! سيتم إضافتها لحسابك فور تأكيد حوالة كليك ✓", 4200);
+      return true;
     } catch (err) {
       await onRefreshAccount?.();
       onToast(err instanceof Error ? err.message : "تعذر تسجيل طلب الحزمة الإضافية", 4000);
+      return false;
     } finally {
       addonInFlightRef.current = false;
       setSubmittingAddon(false);
@@ -255,18 +261,19 @@ export function SubscriptionModal({
     }
   };
 
-  const handleRegisterRequest = async () => {
-    if (subInFlightRef.current || submitting) return;
+  const handleRegisterRequest = async (): Promise<boolean> => {
+    if (subInFlightRef.current || submitting) return false;
     if (lockState.subLocked) {
       onToast(
         lockState.subReason ||
           "لديك بالفعل طلب اشتراك قيد المراجعة الإدارية حالياً.",
         3800
       );
-      return;
+      return false;
     }
     subInFlightRef.current = true;
     setSubmitting(true);
+    setWaReadyAfterSubmit(false);
     try {
       if (workshopName.trim() !== tenant.workshopName || phone.trim() !== tenant.phone) {
         await updateTenantProfile(user.uid, {
@@ -282,14 +289,17 @@ export function SubscriptionModal({
         cliqNote: cliqNote.trim(),
       });
       setCliqNote("");
+      setWaReadyAfterSubmit(true);
       await onRefreshAccount?.();
       onToast("تم تسجيل طلب التفعيل في النظام! أرسله الآن عبر واتساب لتسريع التفعيل ✓", 4000);
+      return true;
     } catch (err) {
       await onRefreshAccount?.();
       onToast(
         err instanceof Error ? err.message : "تعذر تسجيل طلب التفعيل، يرجى المحاولة مرة أخرى",
         4200
       );
+      return false;
     } finally {
       subInFlightRef.current = false;
       setSubmitting(false);
@@ -635,6 +645,12 @@ export function SubscriptionModal({
             />
           </label>
 
+          {addonWaReadyAfterSubmit && (
+            <div className="saas-ok-box">
+              تم حفظ طلب حزمة الأنواع الإضافية في النظام بنجاح ✓ — اضغط زر واتساب الأخضر أدناه الآن لإرسال تفاصيل الحوالة.
+            </div>
+          )}
+
           <div className="saas-action-stack">
             <button
               type="button"
@@ -660,9 +676,32 @@ export function SubscriptionModal({
               target="_blank"
               rel="noopener noreferrer"
               className="btn g full"
+              onClick={async (e) => {
+                if (lockState.addonLocked) {
+                  return;
+                }
+                e.preventDefault();
+                if (submittingAddon || addonInFlightRef.current) return;
+                const ok = await handleRequestExtraTypesAddon();
+                if (ok && typeof document !== "undefined") {
+                  const link = document.createElement("a");
+                  link.href = addonWaUrl;
+                  link.target = "_blank";
+                  link.rel = "noopener noreferrer";
+                  document.body.appendChild(link);
+                  link.click();
+                  link.remove();
+                }
+              }}
             >
               <MessageCircle className="ico-sm" aria-hidden="true" />
-              <span>إرسال طلب الحزمة عبر واتساب ({waPhoneDisplay})</span>
+              <span>
+                {submittingAddon
+                  ? "جاري حفظ طلب الحزمة قبل فتح واتساب..."
+                  : lockState.addonLocked || addonWaReadyAfterSubmit
+                    ? `متابعة طلب الحزمة عبر واتساب (${waPhoneDisplay})`
+                    : `إرسال طلب الحزمة عبر واتساب (${waPhoneDisplay})`}
+              </span>
             </a>
           </div>
         </div>
@@ -796,6 +835,12 @@ export function SubscriptionModal({
               />
             </label>
 
+            {waReadyAfterSubmit && (
+              <div className="saas-ok-box">
+                تم حفظ طلب التفعيل في النظام بنجاح ✓ — اضغط زر واتساب الأخضر أدناه الآن لإرسال تفاصيل الحوالة.
+              </div>
+            )}
+
             <div className="saas-action-stack">
               {latestPending ? (
                 <button
@@ -838,17 +883,31 @@ export function SubscriptionModal({
                 target="_blank"
                 rel="noopener noreferrer"
                 className="btn g full"
-                onClick={() => {
-                  if (!lockState.subLocked && !submitting && !subInFlightRef.current) {
-                    void handleRegisterRequest();
+                onClick={async (e) => {
+                  if (lockState.subLocked) {
+                    return;
+                  }
+                  e.preventDefault();
+                  if (submitting || subInFlightRef.current) return;
+                  const ok = await handleRegisterRequest();
+                  if (ok && typeof document !== "undefined") {
+                    const link = document.createElement("a");
+                    link.href = waUrl;
+                    link.target = "_blank";
+                    link.rel = "noopener noreferrer";
+                    document.body.appendChild(link);
+                    link.click();
+                    link.remove();
                   }
                 }}
               >
                 <MessageCircle className="ico-sm" aria-hidden="true" />
                 <span>
-                  {lockState.subLocked
-                    ? `متابعة الطلب عبر واتساب (${waPhoneDisplay})`
-                    : `طلب التفعيل عبر واتساب (${waPhoneDisplay})`}
+                  {submitting
+                    ? "جاري حفظ الطلب قبل فتح واتساب..."
+                    : lockState.subLocked || waReadyAfterSubmit
+                      ? `متابعة الطلب عبر واتساب (${waPhoneDisplay})`
+                      : `طلب التفعيل عبر واتساب (${waPhoneDisplay})`}
                 </span>
               </a>
 
