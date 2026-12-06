@@ -7,10 +7,12 @@ import {
   ClipboardList,
   Clock,
   Copy,
+  CreditCard,
   Download,
   ExternalLink,
   FileCheck2,
   KeyRound,
+  LayoutGrid,
   Lock,
   Mail,
   MessageCircle,
@@ -105,7 +107,7 @@ interface AdminPanelProps {
   onToast: (msg: string, ms?: number) => void;
 }
 
-type AdminTab = "tenants" | "requests" | "migration" | "alerts" | "settings" | "audit";
+type AdminTab = "overview" | "requests" | "alerts" | "tenants" | "migration" | "settings" | "audit";
 
 export function AdminPanel({
   adminUser,
@@ -117,7 +119,7 @@ export function AdminPanel({
   onCountsUpdated,
   onToast,
 }: AdminPanelProps) {
-  const [tab, setTab] = useState<AdminTab>("tenants");
+  const [tab, setTab] = useState<AdminTab>("overview");
   const [tenants, setTenants] = useState<TenantAccount[]>([]);
   const [requests, setRequests] = useState<ActivationRequestDoc[]>([]);
   const [logs, setLogs] = useState<AuditLogDoc[]>([]);
@@ -262,6 +264,28 @@ export function AdminPanel({
       .filter((item) => item.access.isExpiringSoon)
       .sort((a, b) => a.access.hoursLeft - b.access.hoursLeft);
   }, [tenants, serverNowMs]);
+
+  // قائمة العمود الثاني (الاشتراكات التجريبية والمتابعة: التجارب السارية + الحسابات التي تنتهي خلال 48 ساعة)
+  const trialAndFollowupTenants = useMemo(() => {
+    const q = searchQ.trim().toLowerCase();
+    return tenants
+      .map((t) => ({
+        tenant: t,
+        access: evaluateTenantAccess(t, serverNowMs),
+      }))
+      .filter(({ tenant: t, access: ev }) => {
+        const isFollowupCandidate =
+          ev.state === "trialing" || ev.isExpiringSoon || (!ev.allowed && ev.state !== "owner_free");
+        if (!isFollowupCandidate) return false;
+        if (!q) return true;
+        return (
+          t.email.toLowerCase().includes(q) ||
+          t.workshopName.toLowerCase().includes(q) ||
+          t.phone.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => a.access.hoursLeft - b.access.hoursLeft);
+  }, [tenants, serverNowMs, searchQ]);
 
   const stats = useMemo(() => {
     let active = 0;
@@ -1019,6 +1043,315 @@ export function AdminPanel({
     return map[action] || action;
   };
 
+  // بطاقة الورشة التفصيلية (الفكرة 2: شريط تقدم المشاريع % + نوع الباقة + تاريخ البدء والانتهاء + أزرار التحكم وواتساب)
+  const renderRichWorkshopCard = (t: TenantAccount, compact = false) => {
+    const ev = evaluateTenantAccess(t, serverNowMs);
+    const isBusy = busyId === t.ownerUid;
+    const chosenPlan =
+      planChoiceByTenant[t.ownerUid] ||
+      (t.planId && t.planId !== "trial" && t.planId !== "owner_free"
+        ? t.planId
+        : plans[0]?.id || "starter");
+    const planObj = plans.find((p) => p.id === t.planId);
+    const planName =
+      ev.state === "owner_free"
+        ? "إدارة المنصة"
+        : t.planId === "trial"
+          ? "تجريبية (7 أيام)"
+          : planObj?.name || t.planId;
+
+    const usedProj = Math.max(0, t.projectCount ?? 0);
+    const maxProj =
+      ev.state === "owner_free"
+        ? -1
+        : t.planId === "trial"
+          ? 25
+          : (planObj?.maxProjects ?? 25);
+    const projPct =
+      maxProj > 0
+        ? Math.min(100, Math.round((usedProj / maxProj) * 100))
+        : Math.min(100, usedProj > 0 ? Math.max(15, usedProj * 4) : 0);
+
+    const startMs = tsToMs(t.activatedAt) || tsToMs(t.createdAt);
+    const endMs = ev.activeUntilMs || ev.trialEndsAtMs || ev.expiresAtMs;
+    const waDirect = t.phone
+      ? `https://wa.me/${normalizeJordanWhatsApp(t.phone)}?text=${encodeURIComponent(
+          `مرحباً ${t.workshopName || ""}، نتواصل معك من إدارة منصة شُبَّاكِي.`
+        )}`
+      : null;
+
+    return (
+      <div
+        key={t.ownerUid}
+        className="saas-tenant-card"
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          justifyContent: "space-between",
+          gap: 10,
+          padding: 14,
+          borderRadius: 14,
+        }}
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div className="saas-tenant-top" style={{ alignItems: "flex-start" }}>
+            <div>
+              <b style={{ fontSize: "0.98rem" }}>{t.workshopName || t.displayName || "بدون اسم"}</b>
+              <div className="saas-tenant-sub" style={{ marginTop: 2 }}>
+                <span>{t.displayName || t.email}</span>
+                {t.phone && <span dir="ltr"> · {t.phone}</span>}
+              </div>
+              <div className="saas-tenant-sub" style={{ fontSize: "0.74rem", opacity: 0.78 }} dir="ltr">
+                {t.email}
+              </div>
+            </div>
+            <span className={`saas-status-tag st-${ev.state}`}>
+              {ev.state === "owner_free"
+                ? "المالك (دائم)"
+                : ev.state === "active"
+                  ? `نشط (${ev.activeUntilMs ? `${ev.daysLeft} يوم` : "دائم"})`
+                  : ev.state === "trialing"
+                    ? `تجربة (${ev.daysLeft} يوم)${ev.hasPendingPayment ? " · طلب دفع" : ""}`
+                    : ev.state === "pending_payment"
+                      ? "مقفل — طلب دفع"
+                      : ev.state === "suspended"
+                        ? "موقوف إدارياً"
+                        : "منتهي — مقفل"}
+            </span>
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              fontSize: "0.82rem",
+            }}
+          >
+            <span>
+              نوع الباقة:{" "}
+              <b
+                style={{
+                  padding: "2px 8px",
+                  borderRadius: 6,
+                  background: "rgba(148, 163, 184, 0.16)",
+                }}
+              >
+                {planName}
+              </b>
+            </span>
+            {(t.extraCustomTypesQuota || 0) > 0 && (
+              <span>
+                أنواع إضافية: <b>+{t.extraCustomTypesQuota}</b>
+              </span>
+            )}
+          </div>
+
+          {/* شريط التقدم البصري للمشاريع كما في تصميم الفكرة 2 */}
+          <div
+            style={{
+              padding: "9px 11px",
+              borderRadius: 10,
+              background: "rgba(15, 23, 42, 0.35)",
+              border: "1px solid rgba(148, 163, 184, 0.16)",
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                fontSize: "0.8rem",
+                fontWeight: 700,
+                marginBottom: 6,
+              }}
+            >
+              <span className="tabular-nums">
+                مشاريع: {usedProj}/{maxProj < 0 ? "∞" : maxProj}
+              </span>
+              <span
+                className="tabular-nums"
+                style={{ color: projPct >= 85 ? "#f87171" : "#f59e0b" }}
+              >
+                {maxProj < 0 ? "غير محدود" : `${projPct}%`}
+              </span>
+            </div>
+            <div
+              style={{
+                width: "100%",
+                height: 7,
+                borderRadius: 999,
+                background: "rgba(148, 163, 184, 0.22)",
+                overflow: "hidden",
+              }}
+            >
+              <div
+                style={{
+                  width: `${projPct}%`,
+                  height: "100%",
+                  borderRadius: 999,
+                  background:
+                    projPct >= 85
+                      ? "#ef4444"
+                      : ev.state === "active"
+                        ? "#f59e0b"
+                        : "#38bdf8",
+                }}
+              />
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              fontSize: "0.76rem",
+              opacity: 0.85,
+            }}
+          >
+            <span>
+              تاريخ البدء: <b className="tabular-nums">{fmtDate(startMs)}</b>
+            </span>
+            <span>
+              تاريخ الانتهاء: <b className="tabular-nums">{fmtDate(endMs)}</b>
+            </span>
+          </div>
+        </div>
+
+        {ev.state !== "owner_free" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 6, borderTop: "1px solid rgba(148,163,184,0.14)" }}>
+            <div className="saas-tenant-acts" style={{ marginTop: 0 }}>
+              <select
+                value={chosenPlan}
+                onChange={(e) =>
+                  setPlanChoiceByTenant((prev) => ({ ...prev, [t.ownerUid]: e.target.value }))
+                }
+                style={{ flex: 1, minWidth: 110 }}
+              >
+                {plans.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="btn sm g"
+                disabled={isBusy}
+                onClick={() => void handleActivate(t, 30)}
+              >
+                تفعيل شهر
+              </button>
+              <button
+                type="button"
+                className="btn sm g"
+                disabled={isBusy}
+                onClick={() => void handleActivate(t, 90)}
+              >
+                3 أشهر
+              </button>
+              <button
+                type="button"
+                className="btn sm p"
+                disabled={isBusy}
+                onClick={() => void handleActivate(t, 365)}
+              >
+                سنة
+              </button>
+            </div>
+
+            {!compact && (
+              <div className="saas-tenant-acts" style={{ marginTop: 0 }}>
+                <button
+                  type="button"
+                  className="btn sm w"
+                  disabled={isBusy}
+                  onClick={() => void handleExtend(t, 7)}
+                >
+                  +7 أيام تجربة
+                </button>
+                {ev.state === "active" &&
+                  (() => {
+                    const pDef = getPlanDefaultsById(
+                      plans.find((p) => p.id === t.planId) || { id: t.planId }
+                    );
+                    if (!pDef.allowExtraTypesAddon) return null;
+                    const baseMax = Math.max(
+                      0,
+                      Math.min(LAUNCH_MAX_CUSTOM_TYPES, pDef.maxCustomTypes)
+                    );
+                    const curExtra = t.extraCustomTypesQuota || 0;
+                    const remaining = Math.max(
+                      0,
+                      LAUNCH_MAX_CUSTOM_TYPES - (baseMax + curExtra)
+                    );
+                    const grantDelta = Math.min(pDef.extraTypesPackSize, remaining);
+                    return (
+                      <button
+                        type="button"
+                        className="btn sm p"
+                        disabled={isBusy || remaining <= 0}
+                        onClick={() => void handleGrantExtraTypes(t, grantDelta)}
+                      >
+                        {remaining > 0
+                          ? `+${grantDelta} أنواع إضافية`
+                          : `الحد الأقصى (${LAUNCH_MAX_CUSTOM_TYPES})`}
+                      </button>
+                    );
+                  })()}
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={isBusy}
+                  onClick={() => {
+                    setResetTarget(t);
+                    setResetLinkSent(false);
+                  }}
+                >
+                  <KeyRound className="ico-xs" aria-hidden="true" />
+                  <span>كلمة السر</span>
+                </button>
+                {waDirect && (
+                  <a
+                    href={waDirect}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn sm p"
+                  >
+                    <MessageCircle className="ico-xs" aria-hidden="true" />
+                    <span>تواصل واتساب</span>
+                  </a>
+                )}
+                {t.subscriptionStatus === "suspended" ? (
+                  <button
+                    type="button"
+                    className="btn sm g"
+                    disabled={isBusy}
+                    onClick={() => void handleReactivate(t)}
+                  >
+                    <RotateCcw className="ico-xs" aria-hidden="true" />
+                    <span>إعادة التفعيل</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn sm r"
+                    disabled={isBusy}
+                    onClick={() => void handleSuspend(t)}
+                  >
+                    إيقاف الحساب
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="saas-modal-backdrop" onClick={onClose}>
       <div className="saas-admin-shell" dir="rtl" onClick={(e) => e.stopPropagation()}>
@@ -1026,11 +1359,19 @@ export function AdminPanel({
           <div className="saas-sub-title">
             <Shield className="ico" aria-hidden="true" />
             <div>
-              <h2>لوحة إدارة المنصة (المالك الأساسي)</h2>
-              <p>تحكم آمن ومؤرّخ باشتراكات الورش، طلبات كليك، الباقات، وسجل التدقيق</p>
+              <h2>لوحة تحكم الفرز والإنجاز (Action-First Triage Dashboard)</h2>
+              <p>نظرة عامة شاملة (3 أعمدة) + تبويبات مفصولة للمدفوعات والتجارب ودليل الورش</p>
             </div>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <div className="saas-search-box" style={{ minWidth: 210, margin: 0 }}>
+              <Search className="ico-xs" aria-hidden="true" />
+              <input
+                value={searchQ}
+                placeholder="بحث سريع باسم الورشة أو الهاتف..."
+                onChange={(e) => setSearchQ(e.target.value)}
+              />
+            </div>
             <button
               type="button"
               className="btn sm"
@@ -1047,37 +1388,76 @@ export function AdminPanel({
           </div>
         </div>
 
-        {/* التبويبات (ثابتة وملتفّة بشكل واضح دون قصّ نص) */}
+        {/* التبويبات: الخانة العامة (الكل) + 3 تبويبات مفصولة لكل عمود + تبويبات الإعدادات والتسوية والتدقيق */}
         <div className="saas-admin-tabs">
-          <button type="button" className={tab === "tenants" ? "on" : ""} onClick={() => setTab("tenants")}>
-            <Users className="ico-xs" aria-hidden="true" />
-            <span>الورش ({stats.total})</span>
+          <button
+            type="button"
+            className={tab === "overview" ? "on" : ""}
+            onClick={() => setTab("overview")}
+          >
+            <LayoutGrid className="ico-xs" aria-hidden="true" />
+            <span>الكل (نظرة عامة)</span>
           </button>
-          <button type="button" className={tab === "requests" ? "on" : ""} onClick={() => setTab("requests")}>
-            <MessageCircle className="ico-xs" aria-hidden="true" />
-            <span>طلبات كليك {stats.pendingReqs > 0 ? `(${stats.pendingReqs})` : ""}</span>
+          <button
+            type="button"
+            className={tab === "requests" ? "on" : ""}
+            onClick={() => setTab("requests")}
+          >
+            <CreditCard className="ico-xs" aria-hidden="true" />
+            <span>
+              1. الموافقات العاجلة لمدفوعات كليك{" "}
+              {stats.pendingReqs > 0 ? `(${stats.pendingReqs})` : `(${requests.length})`}
+            </span>
           </button>
-          <button type="button" className={tab === "migration" ? "on" : ""} onClick={() => setTab("migration")}>
-            <ShieldCheck className="ico-xs" aria-hidden="true" />
-            <span>تسوية الحسابات {migrationAttentionCount > 0 ? `(${migrationAttentionCount})` : ""}</span>
-          </button>
-          <button type="button" className={tab === "alerts" ? "on" : ""} onClick={() => setTab("alerts")}>
+          <button
+            type="button"
+            className={tab === "alerts" ? "on" : ""}
+            onClick={() => setTab("alerts")}
+          >
             <BellRing className="ico-xs" aria-hidden="true" />
-            <span>تنبيهات الانتهاء {stats.expiringSoon > 0 ? `(${stats.expiringSoon})` : ""}</span>
+            <span>
+              2. الاشتراكات التجريبية والمتابعة ({trialAndFollowupTenants.length})
+            </span>
           </button>
-          <button type="button" className={tab === "settings" ? "on" : ""} onClick={() => setTab("settings")}>
+          <button
+            type="button"
+            className={tab === "tenants" ? "on" : ""}
+            onClick={() => setTab("tenants")}
+          >
+            <Users className="ico-xs" aria-hidden="true" />
+            <span>3. دليل ورش العمل النشطة ({stats.total})</span>
+          </button>
+          <button
+            type="button"
+            className={tab === "migration" ? "on" : ""}
+            onClick={() => setTab("migration")}
+          >
+            <ShieldCheck className="ico-xs" aria-hidden="true" />
+            <span>
+              تسوية الحسابات {migrationAttentionCount > 0 ? `(${migrationAttentionCount})` : ""}
+            </span>
+          </button>
+          <button
+            type="button"
+            className={tab === "settings" ? "on" : ""}
+            onClick={() => setTab("settings")}
+          >
             <Settings className="ico-xs" aria-hidden="true" />
             <span>الباقات والإعدادات</span>
           </button>
-          <button type="button" className={tab === "audit" ? "on" : ""} onClick={() => setTab("audit")}>
+          <button
+            type="button"
+            className={tab === "audit" ? "on" : ""}
+            onClick={() => setTab("audit")}
+          >
             <ClipboardList className="ico-xs" aria-hidden="true" />
             <span>سجل التدقيق</span>
           </button>
         </div>
 
         <div className="saas-admin-body">
-          {/* مؤشرات سريعة داخل منطقة التمرير حتى لا تضغط الشاشة على الهاتف */}
-          {tab === "tenants" && (
+          {/* مؤشرات سريعة */}
+          {(tab === "overview" || tab === "tenants") && (
             <div className="saas-kpi-grid">
               <div className="saas-kpi">
                 <small>إجمالي الورش</small>
@@ -1106,7 +1486,329 @@ export function AdminPanel({
             </div>
           )}
 
-          {/* 1. الورش والاشتراكات */}
+          {/* ==================== التبويب العام: الكل (الأعمدة الثلاثة جنباً إلى جنب كما في الفكرة 2) ==================== */}
+          {tab === "overview" && (
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(290px, 1fr))",
+                gap: 14,
+                alignItems: "start",
+              }}
+            >
+              {/* العمود الأول: الموافقات العاجلة لمدفوعات كليك */}
+              <div
+                className="saas-section"
+                style={{
+                  margin: 0,
+                  padding: 14,
+                  borderRadius: 16,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    borderBottom: "1px solid rgba(148,163,184,0.16)",
+                    paddingBottom: 10,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <span className="saas-status-tag st-active">{stats.pendingReqs}</span>
+                    <h3 style={{ margin: 0, fontSize: "0.95rem" }}>
+                      الموافقات العاجلة لمدفوعات كليك
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    style={{ width: "auto", margin: 0, padding: "4px 10px", fontSize: 11 }}
+                    onClick={() => setTab("requests")}
+                  >
+                    فتح التبويب ←
+                  </button>
+                </div>
+
+                {requests.slice(0, 6).map((req) => {
+                  const isBusy = busyId === req.id;
+                  const planName = plans.find((p) => p.id === req.planId)?.name || req.planId;
+                  const waReply = req.phone
+                    ? `https://wa.me/${normalizeJordanWhatsApp(req.phone)}?text=${encodeURIComponent(
+                        `مرحباً ${req.workshopName}، تم تأكيد حوالة كليك وتفعيل اشتراكك في شُبَّاكِي (${planName}) بنجاح.`
+                      )}`
+                    : null;
+
+                  return (
+                    <div
+                      key={req.id}
+                      className="saas-tenant-card"
+                      style={{ padding: 12, borderRadius: 12, display: "flex", flexDirection: "column", gap: 8 }}
+                    >
+                      <div className="saas-tenant-top">
+                        <div>
+                          <b>
+                            معرف الدفع #{req.id.slice(0, 5)} — {req.workshopName}
+                          </b>
+                          <div className="saas-tenant-sub">
+                            <span>{req.email}</span>
+                            {req.phone && <span dir="ltr"> · {req.phone}</span>}
+                          </div>
+                        </div>
+                        <span
+                          className={`saas-status-tag ${
+                            req.status === "approved"
+                              ? "st-active"
+                              : req.status === "rejected"
+                                ? "st-suspended"
+                                : "st-trialing"
+                          }`}
+                        >
+                          {req.status === "pending"
+                            ? "معلّق"
+                            : req.status === "approved"
+                              ? "مقبول"
+                              : "مرفوض"}
+                        </span>
+                      </div>
+
+                      <div className="saas-tenant-meta" style={{ fontSize: "0.78rem" }}>
+                        {req.requestType === "extra_types_addon" ? (
+                          <span>
+                            المبلغ: <b>{req.addonPriceJod ?? DEFAULT_EXTRA_TYPES_PACK_PRICE_JOD} د.أ (+{req.extraTypesCount || DEFAULT_EXTRA_TYPES_PACK_SIZE} أنواع)</b>
+                          </span>
+                        ) : (
+                          <span>
+                            الباقة: <b>{planName} ({BILLING_CYCLE_LABELS[req.billingCycle]?.label || req.billingCycle})</b>
+                          </span>
+                        )}
+                        <span>تاريخ الطلب: <b className="tabular-nums">{fmtDate(tsToMs(req.createdAt))}</b></span>
+                      </div>
+
+                      {req.cliqNote && (
+                        <div className="saas-note-banner" style={{ margin: 0, fontSize: "0.76rem" }}>
+                          <b>مرجع كليك:</b> {req.cliqNote}
+                        </div>
+                      )}
+
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        {req.status === "pending" && (
+                          <div style={{ display: "flex", gap: 6 }}>
+                            <button
+                              type="button"
+                              className="btn sm g"
+                              style={{ flex: 1, margin: 0 }}
+                              disabled={isBusy}
+                              onClick={() => void handleReviewReq(req, "approved")}
+                            >
+                              <CheckCircle2 className="ico-xs" aria-hidden="true" />
+                              <span>موافقة</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn sm r"
+                              style={{ width: "auto", margin: 0 }}
+                              disabled={isBusy}
+                              onClick={() => void handleReviewReq(req, "rejected")}
+                            >
+                              <XCircle className="ico-xs" aria-hidden="true" />
+                              <span>رفض</span>
+                            </button>
+                          </div>
+                        )}
+                        {waReply && (
+                          <a
+                            href={waReply}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="btn sm p full"
+                            style={{ margin: 0 }}
+                          >
+                            <MessageCircle className="ico-xs" aria-hidden="true" />
+                            <span>تواصل واتساب</span>
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {!requests.length && (
+                  <p className="saas-empty" style={{ padding: "18px 8px" }}>
+                    {loading ? "جارٍ تحميل طلبات كليك..." : "لا توجد طلبات كليك حالياً."}
+                  </p>
+                )}
+              </div>
+
+              {/* العمود الثاني: الاشتراكات التجريبية والمتابعة */}
+              <div
+                className="saas-section"
+                style={{
+                  margin: 0,
+                  padding: 14,
+                  borderRadius: 16,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    borderBottom: "1px solid rgba(148,163,184,0.16)",
+                    paddingBottom: 10,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <span className="saas-status-tag st-trialing">
+                      {trialAndFollowupTenants.length}
+                    </span>
+                    <h3 style={{ margin: 0, fontSize: "0.95rem" }}>
+                      الاشتراكات التجريبية والمتابعة
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    style={{ width: "auto", margin: 0, padding: "4px 10px", fontSize: 11 }}
+                    onClick={() => setTab("alerts")}
+                  >
+                    فتح التبويب ←
+                  </button>
+                </div>
+
+                {trialAndFollowupTenants.slice(0, 6).map(({ tenant: t, access: ev }) => {
+                  const isTrial = ev.state === "trialing";
+                  const expiresAtIso = fmtDate(ev.expiresAtMs);
+                  const planName =
+                    t.planId === "trial"
+                      ? "تجربة مجانية (7 أيام)"
+                      : plans.find((p) => p.id === t.planId)?.name || t.planId;
+                  const waReminder = t.phone
+                    ? `https://wa.me/${normalizeJordanWhatsApp(t.phone)}?text=${encodeURIComponent(
+                        `مرحباً ${t.workshopName || ""}، نذكّرك بأنه متبقي (${ev.remainingLabel}) على انتهاء ${
+                          isTrial ? "فترتك التجريبية" : "اشتراكك"
+                        } في شُبَّاكِي. للتفعيل أو التجديد عبر كليك (YTSH - البنك العربي) تواصل معنا الآن.`
+                      )}`
+                    : null;
+
+                  return (
+                    <div
+                      key={t.ownerUid}
+                      className="saas-tenant-card"
+                      style={{ padding: 12, borderRadius: 12, display: "flex", flexDirection: "column", gap: 8 }}
+                    >
+                      <div className="saas-tenant-top">
+                        <div>
+                          <b>{t.workshopName || t.displayName || "بدون اسم"}</b>
+                          <div className="saas-tenant-sub">
+                            <span>العميل: {t.displayName || t.email}</span>
+                            {t.phone && <span dir="ltr"> · {t.phone}</span>}
+                          </div>
+                        </div>
+                        <span className="saas-status-tag st-trialing">
+                          {isTrial ? "تجربة" : "متابعة"}
+                        </span>
+                      </div>
+
+                      <div style={{ fontSize: "0.8rem", display: "flex", flexDirection: "column", gap: 4 }}>
+                        <div>
+                          نوع الباقة: <b>{planName}</b>
+                        </div>
+                        <div style={{ color: "#f59e0b", fontWeight: 700 }}>
+                          تاريخ الانتهاء: {ev.remainingLabel} ({expiresAtIso})
+                        </div>
+                        <div style={{ opacity: 0.8 }}>
+                          تاريخ التسجيل: <span className="tabular-nums">{fmtDate(tsToMs(t.createdAt))}</span> · المشاريع: <b>{t.projectCount ?? 0}</b>
+                        </div>
+                      </div>
+
+                      <div style={{ display: "flex", gap: 6 }}>
+                        {waReminder && (
+                          <a
+                            href={waReminder}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="btn sm p"
+                            style={{ flex: 1, margin: 0 }}
+                          >
+                            <MessageCircle className="ico-xs" aria-hidden="true" />
+                            <span>تذكير واتساب</span>
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          className="btn sm g"
+                          style={{ width: "auto", margin: 0 }}
+                          disabled={busyId === t.ownerUid}
+                          onClick={() => void handleActivate(t, 30)}
+                        >
+                          تفعيل شهر
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {!trialAndFollowupTenants.length && (
+                  <p className="saas-empty" style={{ padding: "18px 8px" }}>
+                    {loading ? "جارٍ التحميل..." : "لا توجد تجارب أو اشتراكات بحاجة لمتابعة حالياً."}
+                  </p>
+                )}
+              </div>
+
+              {/* العمود الثالث: دليل ورش العمل النشطة (ببطاقات التفاصيل وشريط التقدم %) */}
+              <div
+                className="saas-section"
+                style={{
+                  margin: 0,
+                  padding: 14,
+                  borderRadius: 16,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    borderBottom: "1px solid rgba(148,163,184,0.16)",
+                    paddingBottom: 10,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <span className="saas-status-tag st-active">{ filteredTenants.length }</span>
+                    <h3 style={{ margin: 0, fontSize: "0.95rem" }}>دليل ورش العمل النشطة</h3>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    style={{ width: "auto", margin: 0, padding: "4px 10px", fontSize: 11 }}
+                    onClick={() => setTab("tenants")}
+                  >
+                    فتح التبويب ←
+                  </button>
+                </div>
+
+                {filteredTenants.slice(0, 6).map((t) => renderRichWorkshopCard(t, true))}
+
+                {!filteredTenants.length && (
+                  <p className="saas-empty" style={{ padding: "18px 8px" }}>
+                    {loading ? "جارٍ تحميل الورش..." : "لا توجد ورش مطابقة."}
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* ==================== التبويب المفصول 3: دليل ورش العمل النشطة وإدارة الورش ==================== */}
           {tab === "tenants" && (
             <>
               {migrationAttentionCount > 0 && (
@@ -1179,9 +1881,9 @@ export function AdminPanel({
                   {(
                     [
                       ["all", "الكل"],
+                      ["active", "فعّال"],
                       ["trialing", "تجربة"],
                       ["pending_payment", "طلب دفع"],
-                      ["active", "فعّال"],
                       ["locked", "مقفل"],
                     ] as const
                   ).map(([k, lbl]) => (
@@ -1296,176 +1998,32 @@ export function AdminPanel({
                 </form>
               )}
 
-              <div className="saas-admin-list">
-                {filteredTenants.map((t) => {
-                  const ev = evaluateTenantAccess(t, serverNowMs);
-                  const isBusy = busyId === t.ownerUid;
-                  const chosenPlan =
-                    planChoiceByTenant[t.ownerUid] ||
-                    (t.planId && t.planId !== "trial" && t.planId !== "owner_free"
-                      ? t.planId
-                      : plans[0]?.id || "starter");
-
-                  return (
-                    <div key={t.ownerUid} className="saas-tenant-card">
-                      <div className="saas-tenant-top">
-                        <div>
-                          <b>{t.workshopName || t.displayName || "بدون اسم"}</b>
-                          <div className="saas-tenant-sub">
-                            <span>{t.email}</span>
-                            {t.phone && <span> · {t.phone}</span>}
-                          </div>
-                        </div>
-                        <span className={`saas-status-tag st-${ev.state}`}>
-                          {ev.state === "owner_free"
-                            ? "المالك (دائم)"
-                            : ev.state === "active"
-                              ? `مشترك (${ev.activeUntilMs ? `${ev.daysLeft} يوم` : "دائم"})`
-                              : ev.state === "trialing"
-                                ? `تجربة (متبقي ${ev.daysLeft} يوم)${ev.hasPendingPayment ? " · طلب دفع" : ""}`
-                                : ev.state === "pending_payment"
-                                  ? "مقفل — طلب دفع قيد المراجعة"
-                                  : ev.state === "suspended"
-                                    ? "موقوف إدارياً"
-                                    : "منتهي — مقفل"}
-                        </span>
-                      </div>
-
-                      <div className="saas-tenant-meta">
-                        <span>الباقة: <b>{plans.find((p) => p.id === t.planId)?.name || t.planId}</b></span>
-                        <span>المشاريع: <b>{t.projectCount ?? 0}</b></span>
-                        {(t.extraCustomTypesQuota || 0) > 0 && (
-                          <span>أنواع إضافية: <b>+{t.extraCustomTypesQuota}</b></span>
-                        )}
-                        <span>التسجيل: <b>{fmtDate(tsToMs(t.createdAt))}</b></span>
-                        {ev.activeUntilMs && <span>ينتهي: <b>{fmtDate(ev.activeUntilMs)}</b></span>}
-                        {ev.trialEndsAtMs && <span>نهاية التجربة: <b>{fmtDate(ev.trialEndsAtMs)}</b></span>}
-                      </div>
-
-                      {ev.state !== "owner_free" && (
-                        <div className="saas-tenant-acts">
-                          <select
-                            value={chosenPlan}
-                            onChange={(e) =>
-                              setPlanChoiceByTenant((prev) => ({ ...prev, [t.ownerUid]: e.target.value }))
-                            }
-                          >
-                            {plans.map((p) => (
-                              <option key={p.id} value={p.id}>
-                                {p.name}
-                              </option>
-                            ))}
-                          </select>
-                          <button
-                            type="button"
-                            className="btn sm g"
-                            disabled={isBusy}
-                            onClick={() => void handleActivate(t, 30)}
-                          >
-                            تفعيل شهر
-                          </button>
-                          <button
-                            type="button"
-                            className="btn sm g"
-                            disabled={isBusy}
-                            onClick={() => void handleActivate(t, 90)}
-                          >
-                            3 أشهر
-                          </button>
-                          <button
-                            type="button"
-                            className="btn sm p"
-                            disabled={isBusy}
-                            onClick={() => void handleActivate(t, 365)}
-                          >
-                            سنة
-                          </button>
-                          <button
-                            type="button"
-                            className="btn sm w"
-                            disabled={isBusy}
-                            onClick={() => void handleExtend(t, 7)}
-                          >
-                            +7 أيام تجربة
-                          </button>
-                          {ev.state === "active" &&
-                            (() => {
-                              const pDef = getPlanDefaultsById(
-                                plans.find((p) => p.id === t.planId) || { id: t.planId }
-                              );
-                              if (!pDef.allowExtraTypesAddon) return null;
-                              const baseMax = Math.max(
-                                0,
-                                Math.min(LAUNCH_MAX_CUSTOM_TYPES, pDef.maxCustomTypes)
-                              );
-                              const curExtra = t.extraCustomTypesQuota || 0;
-                              const remaining = Math.max(
-                                0,
-                                LAUNCH_MAX_CUSTOM_TYPES - (baseMax + curExtra)
-                              );
-                              const grantDelta = Math.min(pDef.extraTypesPackSize, remaining);
-                              return (
-                                <button
-                                  type="button"
-                                  className="btn sm p"
-                                  disabled={isBusy || remaining <= 0}
-                                  onClick={() => void handleGrantExtraTypes(t, grantDelta)}
-                                >
-                                  {remaining > 0
-                                    ? `+${grantDelta} أنواع إضافية`
-                                    : `الحد الأقصى (${LAUNCH_MAX_CUSTOM_TYPES})`}
-                                </button>
-                              );
-                            })()}
-                          <button
-                            type="button"
-                            className="btn sm"
-                            disabled={isBusy}
-                            onClick={() => {
-                              setResetTarget(t);
-                              setResetLinkSent(false);
-                            }}
-                          >
-                            <KeyRound className="ico-xs" aria-hidden="true" />
-                            <span>كلمة السر</span>
-                          </button>
-                          {t.subscriptionStatus === "suspended" ? (
-                            <button
-                              type="button"
-                              className="btn sm g"
-                              disabled={isBusy}
-                              onClick={() => void handleReactivate(t)}
-                            >
-                              <RotateCcw className="ico-xs" aria-hidden="true" />
-                              <span>إعادة التفعيل</span>
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              className="btn sm r"
-                              disabled={isBusy}
-                              onClick={() => void handleSuspend(t)}
-                            >
-                              إيقاف الحساب
-                            </button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-                {!filteredTenants.length && (
-                  <p className="saas-empty">
-                    {loading ? "جارٍ تحميل الورش..." : "لا توجد ورش مطابقة للبحث."}
-                  </p>
-                )}
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fill, minmax(310px, 1fr))",
+                  gap: 12,
+                }}
+              >
+                {filteredTenants.map((t) => renderRichWorkshopCard(t, false))}
               </div>
+              {!filteredTenants.length && (
+                <p className="saas-empty">
+                  {loading ? "جارٍ تحميل الورش..." : "لا توجد ورش مطابقة للبحث."}
+                </p>
+              )}
             </>
           )}
 
-          {/* 2. طلبات التفعيل عبر كليك */}
+          {/* ==================== التبويب المفصول 1: الموافقات العاجلة لمدفوعات كليك ==================== */}
           {tab === "requests" && (
-            <div className="saas-admin-list">
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fill, minmax(310px, 1fr))",
+                gap: 12,
+              }}
+            >
               {requests.map((req) => {
                 const isBusy = busyId === req.id;
                 const planName = plans.find((p) => p.id === req.planId)?.name || req.planId;
@@ -1476,94 +2034,105 @@ export function AdminPanel({
                   : null;
 
                 return (
-                  <div key={req.id} className="saas-tenant-card">
-                    <div className="saas-tenant-top">
-                      <div>
-                        <b>{req.workshopName}</b>
-                        <div className="saas-tenant-sub">
-                          <span>{req.email}</span>
-                          {req.phone && <span> · {req.phone}</span>}
+                  <div
+                    key={req.id}
+                    className="saas-tenant-card"
+                    style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", gap: 10, padding: 14 }}
+                  >
+                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                      <div className="saas-tenant-top">
+                        <div>
+                          <b>
+                            معرف الدفع #{req.id.slice(0, 6)} — {req.workshopName}
+                          </b>
+                          <div className="saas-tenant-sub">
+                            <span>{req.email}</span>
+                            {req.phone && <span dir="ltr"> · {req.phone}</span>}
+                          </div>
                         </div>
+                        <span
+                          className={`saas-status-tag ${
+                            req.status === "approved"
+                              ? "st-active"
+                              : req.status === "rejected"
+                                ? "st-suspended"
+                                : "st-trialing"
+                          }`}
+                        >
+                          {req.status === "pending"
+                            ? "قيد المراجعة"
+                            : req.status === "approved"
+                              ? "تم التأكيد والتفعيل"
+                              : "مرفوض"}
+                        </span>
                       </div>
-                      <span
-                        className={`saas-status-tag ${
-                          req.status === "approved"
-                            ? "st-active"
-                            : req.status === "rejected"
-                              ? "st-suspended"
-                              : "st-trialing"
-                        }`}
-                      >
-                        {req.status === "pending"
-                          ? "قيد المراجعة"
-                          : req.status === "approved"
-                            ? "تم التأكيد والتفعيل"
-                            : "مرفوض"}
-                      </span>
-                    </div>
 
-                    <div className="saas-tenant-meta">
-                      {req.requestType === "extra_types_addon" ? (
-                        <>
-                          <span>
-                            نوع الطلب: <b>حزمة أنواع إضافية (+{req.extraTypesCount || DEFAULT_EXTRA_TYPES_PACK_SIZE} أنواع)</b>
-                          </span>
-                          <span>
-                            المبلغ (مرة واحدة): <b>{req.addonPriceJod ?? DEFAULT_EXTRA_TYPES_PACK_PRICE_JOD} دنانير</b>
-                          </span>
-                          <span>الباقة: <b>{planName}</b></span>
-                        </>
-                      ) : (
-                        <>
-                          <span>الباقة: <b>{planName}</b></span>
-                          <span>المدة: <b>{BILLING_CYCLE_LABELS[req.billingCycle]?.label || req.billingCycle}</b></span>
-                        </>
+                      <div className="saas-tenant-meta">
+                        {req.requestType === "extra_types_addon" ? (
+                          <>
+                            <span>
+                              نوع الطلب: <b>حزمة أنواع إضافية (+{req.extraTypesCount || DEFAULT_EXTRA_TYPES_PACK_SIZE} أنواع)</b>
+                            </span>
+                            <span>
+                              المبلغ (مرة واحدة): <b>{req.addonPriceJod ?? DEFAULT_EXTRA_TYPES_PACK_PRICE_JOD} دنانير</b>
+                            </span>
+                            <span>الباقة: <b>{planName}</b></span>
+                          </>
+                        ) : (
+                          <>
+                            <span>الباقة: <b>{planName}</b></span>
+                            <span>المدة: <b>{BILLING_CYCLE_LABELS[req.billingCycle]?.label || req.billingCycle}</b></span>
+                          </>
+                        )}
+                        <span>تاريخ الطلب: <b className="tabular-nums">{fmtDate(tsToMs(req.createdAt))}</b></span>
+                      </div>
+
+                      {req.cliqNote && (
+                        <div className="saas-note-banner" style={{ margin: 0 }}>
+                          <b>ملاحظة كليك:</b> {req.cliqNote}
+                        </div>
                       )}
-                      <span>التاريخ: <b>{fmtDate(tsToMs(req.createdAt))}</b></span>
                     </div>
 
-                    {req.cliqNote && (
-                      <div className="saas-note-banner">
-                        <b>ملاحظة كليك:</b> {req.cliqNote}
-                      </div>
-                    )}
-
-                    <div className="saas-tenant-acts">
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 6 }}>
                       {req.status === "pending" && (
-                        <>
+                        <div style={{ display: "flex", gap: 6 }}>
                           <button
                             type="button"
                             className="btn sm g"
+                            style={{ flex: 1, margin: 0 }}
                             disabled={isBusy}
                             onClick={() => void handleReviewReq(req, "approved")}
                           >
                             <CheckCircle2 className="ico-xs" aria-hidden="true" />
                             <span>
                               {req.requestType === "extra_types_addon"
-                                ? `تأكيد الدفع وإضافة +${req.extraTypesCount || DEFAULT_EXTRA_TYPES_PACK_SIZE} أنواع فوراً`
-                                : "تأكيد الدفع وتفعيل الاشتراك فوراً"}
+                                ? `موافقة (+${req.extraTypesCount || DEFAULT_EXTRA_TYPES_PACK_SIZE} أنواع)`
+                                : "موافقة وتفعيل الاشتراك"}
                             </span>
                           </button>
                           <button
                             type="button"
                             className="btn sm r"
+                            style={{ width: "auto", margin: 0 }}
                             disabled={isBusy}
                             onClick={() => void handleReviewReq(req, "rejected")}
                           >
                             <XCircle className="ico-xs" aria-hidden="true" />
-                            <span>رفض الطلب</span>
+                            <span>رفض</span>
                           </button>
-                        </>
+                        </div>
                       )}
                       {waReply && (
                         <a
                           href={waReply}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="btn sm"
+                          className="btn sm p full"
+                          style={{ margin: 0 }}
                         >
                           <MessageCircle className="ico-xs" aria-hidden="true" />
-                          <span>مراسلة الورشة واتساب</span>
+                          <span>تواصل واتساب</span>
                         </a>
                       )}
                     </div>
@@ -1571,97 +2140,166 @@ export function AdminPanel({
                 );
               })}
               {!requests.length && (
-                <p className="saas-empty">
+                <p className="saas-empty" style={{ gridColumn: "1 / -1" }}>
                   {loading ? "جارٍ تحميل طلبات كليك..." : "لا توجد طلبات دفع عبر كليك حتى الآن."}
                 </p>
               )}
             </div>
           )}
 
-          {/* 3. تنبيهات قرب الانتهاء (< يومين) — محسوبة محلياً دون استهلاك قراءات أو كتابات إضافية */}
+          {/* ==================== التبويب المفصول 2: الاشتراكات التجريبية والمتابعة ==================== */}
           {tab === "alerts" && (
             <div className="saas-admin-list">
               <div className="saas-note-banner">
-                <b>الحسابات المتبقي لها أقل من يومين (تجريبية أو مدفوعة):</b>{" "}
-                تظهر التنبيهات للمستخدم تلقائياً داخل التطبيق، ويمكنك هنا تذكير الورشة فوراً عبر
-                البريد الإلكتروني أو واتساب مجاناً ضمن خطة Spark بدون أي خادم مدفوع.
+                <b>متابعة الاشتراكات التجريبية (7 أيام) والورش القريبة من الانتهاء:</b>{" "}
+                يمكنك من هذا التبويب متابعة جميع الورش في فترة التجربة أو التي قارب اشتراكها على الانتهاء، وإرسال تذكير فوري عبر واتساب أو البريد الإلكتروني أو تمديد تجربتها.
               </div>
 
-              {expiringTenants.map(({ tenant: t, access: ev }) => {
-                const isBusy = busyId === t.ownerUid;
-                const isTrial = ev.state === "trialing";
-                const expiresAtIso = fmtDate(ev.expiresAtMs);
-                const emailPkg = buildExpiryReminderEmailContent({
-                  workshopName: t.workshopName || t.displayName || "ورشتي",
-                  userEmail: t.email,
-                  adminEmail: OWNER_ADMIN_EMAIL,
-                  phone: t.phone,
-                  isTrial,
-                  remainingLabel: ev.remainingLabel,
-                  expiresAtIso,
-                  whatsappPhone: config.whatsappPhone || DEFAULT_WHATSAPP_PHONE,
-                });
-                const waReminder = t.phone
-                  ? `https://wa.me/${normalizeJordanWhatsApp(t.phone)}?text=${encodeURIComponent(
-                      `مرحباً ${t.workshopName || ""}، نذكّرك بأنه متبقي أقل من يومين (${ev.remainingLabel}) على انتهاء ${
-                        isTrial ? "فترتك التجريبية" : "اشتراكك"
-                      } في شُبَّاكِي. للتفعيل أو التجديد عبر كليك تواصل معنا الآن.`
-                    )}`
-                  : null;
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fill, minmax(310px, 1fr))",
+                  gap: 12,
+                }}
+              >
+                {trialAndFollowupTenants.map(({ tenant: t, access: ev }) => {
+                  const isBusy = busyId === t.ownerUid;
+                  const isTrial = ev.state === "trialing";
+                  const expiresAtIso = fmtDate(ev.expiresAtMs);
+                  const usedProj = Math.max(0, t.projectCount ?? 0);
+                  const maxProj = 25;
+                  const projPct = Math.min(100, Math.round((usedProj / maxProj) * 100));
+                  const emailPkg = buildExpiryReminderEmailContent({
+                    workshopName: t.workshopName || t.displayName || "ورشتي",
+                    userEmail: t.email,
+                    adminEmail: OWNER_ADMIN_EMAIL,
+                    phone: t.phone,
+                    isTrial,
+                    remainingLabel: ev.remainingLabel,
+                    expiresAtIso,
+                    whatsappPhone: config.whatsappPhone || DEFAULT_WHATSAPP_PHONE,
+                  });
+                  const waReminder = t.phone
+                    ? `https://wa.me/${normalizeJordanWhatsApp(t.phone)}?text=${encodeURIComponent(
+                        `مرحباً ${t.workshopName || ""}، نذكّرك بأنه متبقي (${ev.remainingLabel}) على انتهاء ${
+                          isTrial ? "فترتك التجريبية" : "اشتراكك"
+                        } في شُبَّاكِي. للتفعيل أو التجديد عبر كليك (YTSH - البنك العربي) تواصل معنا الآن.`
+                      )}`
+                    : null;
 
-                return (
-                  <div key={t.ownerUid} className="saas-tenant-card">
-                    <div className="saas-tenant-top">
-                      <div>
-                        <b>{t.workshopName || t.displayName || "بدون اسم"}</b>
-                        <div className="saas-tenant-sub">
-                          <span>{t.email}</span>
-                          {t.phone && <span> · {t.phone}</span>}
+                  return (
+                    <div
+                      key={t.ownerUid}
+                      className="saas-tenant-card"
+                      style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", gap: 10, padding: 14 }}
+                    >
+                      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                        <div className="saas-tenant-top">
+                          <div>
+                            <b>{t.workshopName || t.displayName || "بدون اسم"}</b>
+                            <div className="saas-tenant-sub">
+                              <span>{t.email}</span>
+                              {t.phone && <span dir="ltr"> · {t.phone}</span>}
+                            </div>
+                          </div>
+                          <span className="saas-status-tag st-trialing">
+                            <Clock className="ico-xs" aria-hidden="true" />{" "}
+                            {isTrial ? "تجربة" : "متابعة"} · {ev.remainingLabel}
+                          </span>
+                        </div>
+
+                        <div className="saas-tenant-meta">
+                          <span>نوع الباقة: <b>{plans.find((p) => p.id === t.planId)?.name || "تجربة مجانية"}</b></span>
+                          <span style={{ color: "#f59e0b" }}>تاريخ الانتهاء: <b className="tabular-nums">{expiresAtIso}</b></span>
+                          <span>تاريخ البدء: <b className="tabular-nums">{fmtDate(tsToMs(t.createdAt))}</b></span>
+                        </div>
+
+                        {/* شريط التقدم للمشاريع المحفوظة */}
+                        <div
+                          style={{
+                            padding: "8px 10px",
+                            borderRadius: 10,
+                            background: "rgba(15, 23, 42, 0.35)",
+                            border: "1px solid rgba(148, 163, 184, 0.16)",
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: "flex",
+                              justifyContent: "space-between",
+                              fontSize: "0.78rem",
+                              fontWeight: 700,
+                              marginBottom: 4,
+                            }}
+                          >
+                            <span className="tabular-nums">مشاريع: {usedProj}/{maxProj}</span>
+                            <span className="tabular-nums" style={{ color: "#f59e0b" }}>{projPct}%</span>
+                          </div>
+                          <div
+                            style={{
+                              width: "100%",
+                              height: 6,
+                              borderRadius: 999,
+                              background: "rgba(148, 163, 184, 0.22)",
+                              overflow: "hidden",
+                            }}
+                          >
+                            <div
+                              style={{
+                                width: `${projPct}%`,
+                                height: "100%",
+                                borderRadius: 999,
+                                background: "#f59e0b",
+                              }}
+                            />
+                          </div>
                         </div>
                       </div>
-                      <span className="saas-status-tag st-trialing">
-                        <Clock className="ico-xs" aria-hidden="true" />{" "}
-                        {isTrial ? "تجربة" : "مدفوع"} · متبقي {ev.remainingLabel}
-                      </span>
-                    </div>
 
-                    <div className="saas-tenant-meta">
-                      <span>تاريخ الانتهاء: <b>{expiresAtIso}</b></span>
-                      <span>الباقة: <b>{plans.find((p) => p.id === t.planId)?.name || t.planId}</b></span>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingTop: 6 }}>
+                        {waReminder && (
+                          <a
+                            href={waReminder}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="btn sm p full"
+                            style={{ margin: 0 }}
+                          >
+                            <MessageCircle className="ico-xs" aria-hidden="true" />
+                            <span>تذكير واتساب</span>
+                          </a>
+                        )}
+                        <div className="saas-tenant-acts" style={{ marginTop: 0 }}>
+                          <a href={emailPkg.mailtoUrl} className="btn sm">
+                            <Mail className="ico-xs" aria-hidden="true" />
+                            <span>تذكير بالإيميل</span>
+                          </a>
+                          <button
+                            type="button"
+                            className="btn sm g"
+                            disabled={isBusy}
+                            onClick={() => void handleActivate(t, 30)}
+                          >
+                            تفعيل شهر
+                          </button>
+                          <button
+                            type="button"
+                            className="btn sm w"
+                            disabled={isBusy}
+                            onClick={() => void handleExtend(t, 7)}
+                          >
+                            +7 أيام تجربة
+                          </button>
+                        </div>
+                      </div>
                     </div>
+                  );
+                })}
+              </div>
 
-                    <div className="saas-tenant-acts">
-                      <a href={emailPkg.mailtoUrl} className="btn sm p">
-                        <Mail className="ico-xs" aria-hidden="true" />
-                        <span>إرسال تذكير بالبريد الإلكتروني</span>
-                      </a>
-                      {waReminder && (
-                        <a
-                          href={waReminder}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="btn sm g"
-                        >
-                          <MessageCircle className="ico-xs" aria-hidden="true" />
-                          <span>تذكير واتساب</span>
-                        </a>
-                      )}
-                      <button
-                        type="button"
-                        className="btn sm g"
-                        disabled={isBusy}
-                        onClick={() => void handleActivate(t, 30)}
-                      >
-                        تجديد شهر
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-
-              {!expiringTenants.length && (
+              {!trialAndFollowupTenants.length && (
                 <p className="saas-empty">
-                  لا توجد حالياً حسابات تجريبية أو مدفوعة متبقي لها أقل من يومين.
+                  لا توجد حالياً حسابات تجريبية أو اشتراكات بحاجة لمتابعة.
                 </p>
               )}
             </div>
