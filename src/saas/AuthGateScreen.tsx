@@ -32,6 +32,7 @@ interface AuthGateScreenProps {
   onEmailSignIn: (email: string, password: string) => Promise<void>;
   onEmailSignUp: (payload: EmailSignUpPayload) => Promise<void>;
   onForgotPassword: (email: string) => Promise<boolean>;
+  onContinueAsGuest?: () => void;
   plans: SubscriptionPlan[];
   config: PlatformConfig;
   authError: string;
@@ -45,6 +46,7 @@ export function AuthGateScreen({
   onEmailSignIn,
   onEmailSignUp,
   onForgotPassword,
+  onContinueAsGuest,
   plans,
   config,
   authError,
@@ -179,18 +181,47 @@ export function AuthGateScreen({
         <div className="saas-trial-highlight">
           <ShieldCheck className="ico" aria-hidden="true" />
           <div>
-            <b>تجربة مجانية لمدة {config.trialDaysDefault || 7} أيام بعد توثيق البريد الإلكتروني</b>
+            <b>تجربة مجانية لمدة {config.trialDaysDefault || 7} أيام + 3 ملفات PDF مجانية</b>
             <small>
-              بعد إنشاء الحساب سنرسل رسالة توثيق لبريدك؛ وبمجرد التوثيق تبدأ تجربتك المجانية فوراً
-              (استيراد وتصدير الأنواع والقياسات متاح بدءاً من الباقة الاحترافية، بينما يتاح نسخ ولصق القياسات دائماً).
-              بعد انتهاء التجربة يُغلق الحساب تلقائياً مع حفظ كامل مشاريعك لحين التفعيل عبر كليك (CliQ).
+              سجّل بحساب Google لتفعيل فوري بدون انتظار رسالة توثيق، واحفظ مشاريعك سحابياً مع 3 تصديرات
+              PDF (كشف قص المشغل أو عرض سعر للزبون). بعد انتهاء التجربة تبقى مشاريعك محفوظة لحين
+              التفعيل عبر كليك (CliQ).
             </small>
           </div>
         </div>
 
         <button
           type="button"
-          className="btn g full mb-3"
+          className="btn full saas-google-btn mb-3"
+          disabled={busy || googleBusy}
+          onClick={handleGoogle}
+        >
+          <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M21.35 11.1h-9.18v2.92h5.27c-.23 1.48-1.74 4.35-5.27 4.35-3.17 0-5.76-2.63-5.76-5.87s2.59-5.87 5.76-5.87c1.81 0 3.02.77 3.71 1.43l2.53-2.44C16.79 4.1 14.7 3.2 12.17 3.2 7.12 3.2 3 7.32 3 12.5s4.12 9.3 9.17 9.3c5.29 0 8.8-3.72 8.8-8.95 0-.6-.06-1.06-.15-1.75Z"
+            />
+          </svg>
+          <span>
+            {googleBusy
+              ? "جارٍ تسجيل الدخول..."
+              : "متابعة بحساب Google (تفعيل فوري بدون انتظار إيميل)"}
+          </span>
+        </button>
+
+        {onContinueAsGuest && (
+          <button
+            type="button"
+            className="btn g full mb-3"
+            onClick={onContinueAsGuest}
+          >
+            <span>← تجربة الحاسبة فوراً بدون حساب (حتى شباكين)</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          className="btn full mb-3"
           onClick={() => setVideoOpen(true)}
         >
           <PlayCircle className="ico-sm" aria-hidden="true" />
@@ -376,25 +407,6 @@ export function AuthGateScreen({
             ) : null}
           </div>
         </form>
-
-        <div className="saas-divider">
-          <span>أو الدخول السريع عبر Google</span>
-        </div>
-
-        <button
-          type="button"
-          className="btn full saas-google-btn"
-          disabled={busy || googleBusy}
-          onClick={handleGoogle}
-        >
-          <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
-            <path
-              fill="currentColor"
-              d="M21.35 11.1h-9.18v2.92h5.27c-.23 1.48-1.74 4.35-5.27 4.35-3.17 0-5.76-2.63-5.76-5.87s2.59-5.87 5.76-5.87c1.81 0 3.02.77 3.71 1.43l2.53-2.44C16.79 4.1 14.7 3.2 12.17 3.2 7.12 3.2 3 7.32 3 12.5s4.12 9.3 9.17 9.3c5.29 0 8.8-3.72 8.8-8.95 0-.6-.06-1.06-.15-1.75Z"
-            />
-          </svg>
-          <span>{googleBusy ? "جارٍ تسجيل الدخول..." : "المتابعة بحساب Google"}</span>
-        </button>
 
         <div className="saas-plans-preview">
           <h3>الباقات المتاحة بعد التجربة</h3>

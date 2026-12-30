@@ -58,6 +58,8 @@ import {
   DEFAULT_PLANS,
   DEFAULT_PLATFORM_CONFIG,
   DEFAULT_WHATSAPP_PHONE,
+  GUEST_MAX_WINDOWS,
+  TRIAL_FREE_PDF_EXPORTS,
   TRIAL_MAX_PROJECTS,
   buildWhatsAppActivationUrl,
   evaluateTenantAccess,
@@ -90,10 +92,14 @@ import {
 } from "./saas/service";
 import {
   cleanupLegacyGlobalKeys,
+  consumeGuestDraft,
   consumePendingSignupProfile,
+  getTrialPdfExportsUsed,
+  incrementTrialPdfExportsUsed,
   loadScopedExportSpecs,
   loadScopedProjects,
   readScopedRawState,
+  saveGuestDraft,
   savePendingSignupProfile,
   saveScopedAppState,
   saveScopedExportSpecs,
@@ -155,7 +161,7 @@ import { buildXlsx } from "./export/xlsx";
 import type { XlsxSettingsConfig } from "./export/xlsx";
 import { parseImportedWorkbook, readXlsxSheets } from "./export/xlsxImport";
 import type { ParsedWorkbook } from "./export/xlsxImport";
-import { buildPdf } from "./export/pdf";
+import { buildCustomerQuotePdf, buildPdf } from "./export/pdf";
 import { TermsModal } from "./components/TermsModal";
 import type {
   AppState,
@@ -272,10 +278,14 @@ function TypeIcon({ iconKey }: { iconKey: "a" | "b" | "c" | "d" | "e" }) {
   );
 }
 
-function withTrailingEmpty(rows: WindowRow[]): WindowRow[] {
-  const r = rows[rows.length - 1];
-  if (!r || r.L || r.W || r.p) return [...rows, { n: "", L: "", W: "" }];
-  return rows;
+function withTrailingEmpty(rows: WindowRow[], maxRows?: number): WindowRow[] {
+  const limited = typeof maxRows === "number" ? rows.slice(0, maxRows) : rows;
+  const r = limited[limited.length - 1];
+  if (!r || r.L || r.W || r.p) {
+    if (typeof maxRows === "number" && limited.length >= maxRows) return limited;
+    return [...limited, { n: "", L: "", W: "" }];
+  }
+  return limited;
 }
 
 function hydrateState(rawObj: unknown): AppState {
@@ -478,6 +488,8 @@ export default function App() {
   const [adminPendingCount, setAdminPendingCount] = useState(0);
   const [adminExpiringCount, setAdminExpiringCount] = useState(0);
   const [subModalOpen, setSubModalOpen] = useState(false);
+  const [guestAuthOpen, setGuestAuthOpen] = useState(false);
+  const [trialPdfUsed, setTrialPdfUsed] = useState(0);
   const [adminPanelOpen, setAdminPanelOpen] = useState(false);
   const [tutorialVideoOpen, setTutorialVideoOpen] = useState(false);
   const [termsModalOpen, setTermsModalOpen] = useState(false);
@@ -700,6 +712,32 @@ export default function App() {
     return planLimits.allowImportExport;
   }, [isAdminUser, tenant, tenantAccess.state, planLimits.allowImportExport]);
 
+  const isGuest = !authUser;
+  const isTrialActive = Boolean(
+    authUser && tenant && tenantAccess.state === "trialing" && tenantAccess.allowed
+  );
+  const trialPdfRemaining = isTrialActive
+    ? Math.max(0, TRIAL_FREE_PDF_EXPORTS - trialPdfUsed)
+    : 0;
+  const canExportPdf = Boolean(canExportFiles || (isTrialActive && trialPdfRemaining > 0));
+  const hidePdfPlatformBranding = Boolean(
+    isAdminUser || (tenantAccess.state === "active" && tenant?.planId === "business")
+  );
+
+  const formatRowsForSession = useCallback(
+    (rows: WindowRow[]) =>
+      withTrailingEmpty(rows, isGuest ? GUEST_MAX_WINDOWS : undefined),
+    [isGuest]
+  );
+
+  const promptGuestSignUp = useCallback(
+    (msg: string) => {
+      toast(msg, 4500);
+      setGuestAuthOpen(true);
+    },
+    [toast]
+  );
+
   // مزامنة توقيت الخادم الموثوق عند التشغيل وتحديث المؤقت كل دقيقة لإقفال التجربة المنتهية تلقائياً
   useEffect(() => {
     void fetchServerTimeOffsetMs().then(setServerOffsetMs);
@@ -713,10 +751,14 @@ export default function App() {
       setAuthUser(u);
       setEmailVerifiedFlag(Boolean(u?.emailVerified));
       setAuthReady(true);
-      if (!u) {
+      if (u) {
+        setGuestAuthOpen(false);
+        setTrialPdfUsed(getTrialPdfExportsUsed(u.uid));
+      } else {
         loadedStorageUidRef.current = null;
         setTenant(null);
         setTenantLoaded(false);
+        setTrialPdfUsed(0);
         setMyRequests([]);
         setAdminPendingCount(0);
         setAdminExpiringCount(0);
@@ -735,21 +777,59 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  // تحميل بيانات الحاسبة المعزولة لكل uid فقط بعد توثيق البريد الإلكتروني
+  // حفظ مسودة الزائر محلياً في sessionStorage لنقلها تلقائياً عند تسجيل الدخول
+  useEffect(() => {
+    if (!isGuest) return;
+    if (!state.rows.some((r) => Boolean(r.L || r.W || r.n || r.p))) return;
+    saveGuestDraft({
+      state,
+      pjName,
+      specs: {
+        color: specColor,
+        glass: specGlass,
+        notes: specNotes,
+        pricePerSqm: specPricePerSqm,
+      },
+      savedAt: Date.now(),
+    });
+  }, [isGuest, state, pjName, specColor, specGlass, specNotes, specPricePerSqm]);
+
+  // تحميل بيانات الحاسبة المعزولة لكل uid فقط بعد توثيق البريد الإلكتروني مع نقل مسودة الزائر إن وُجدت
   useEffect(() => {
     if (!authUser || !emailVerifiedFlag) return;
     if (loadedStorageUidRef.current === authUser.uid) return;
     loadedStorageUidRef.current = authUser.uid;
-    setState(loadScopedInitialState(authUser.uid));
-    setProjects(loadScopedProjects(authUser.uid));
+    setTrialPdfUsed(getTrialPdfExportsUsed(authUser.uid));
+    const loaded = loadScopedInitialState(authUser.uid);
     const savedSpecs = loadScopedExportSpecs(authUser.uid);
-    setSpecColor(savedSpecs.color);
-    setSpecGlass(savedSpecs.glass);
-    setSpecNotes(savedSpecs.notes);
-    setSpecPricePerSqm(savedSpecs.pricePerSqm);
-    setPjName("");
-    setNewProjName("");
-  }, [authUser, emailVerifiedFlag]);
+    const hasExistingRows = loaded.rows.some((r) => Boolean(r.L || r.W || r.n || r.p));
+    const guestDraft = !hasExistingRows ? consumeGuestDraft() : null;
+    if (guestDraft && guestDraft.state.rows?.some((r) => Boolean(r.L || r.W || r.n || r.p))) {
+      const hydratedDraft = hydrateState(guestDraft.state);
+      hydratedDraft.layout = syncLayoutWithCustom(hydratedDraft);
+      hydratedDraft.rows = withTrailingEmpty(hydratedDraft.rows);
+      setState(hydratedDraft);
+      saveScopedAppState(authUser.uid, hydratedDraft);
+      setProjects(loadScopedProjects(authUser.uid));
+      setSpecColor(guestDraft.specs.color);
+      setSpecGlass(guestDraft.specs.glass);
+      setSpecNotes(guestDraft.specs.notes);
+      setSpecPricePerSqm(guestDraft.specs.pricePerSqm);
+      saveScopedExportSpecs(authUser.uid, guestDraft.specs);
+      setPjName(guestDraft.pjName || "");
+      setNewProjName(guestDraft.pjName || "");
+      toast("تم نقل قياساتك إلى حساب ورشتك بنجاح ✓", 3800);
+    } else {
+      setState(loaded);
+      setProjects(loadScopedProjects(authUser.uid));
+      setSpecColor(savedSpecs.color);
+      setSpecGlass(savedSpecs.glass);
+      setSpecNotes(savedSpecs.notes);
+      setSpecPricePerSqm(savedSpecs.pricePerSqm);
+      setPjName("");
+      setNewProjName("");
+    }
+  }, [authUser, emailVerifiedFlag, toast]);
 
   // حفظ تفاصيل التنفيذ والتسعير السريع محلياً بشكل معزول لكل مستخدم حتى لا تضيع عند تحديث الصفحة
   useEffect(() => {
@@ -1574,7 +1654,7 @@ export default function App() {
   const updateRow = (idx: number, patch: Partial<WindowRow>) => {
     setState((prev) => {
       const rows = prev.rows.map((r, i) => (i === idx ? { ...r, ...patch } : r));
-      const updated = withTrailingEmpty(rows);
+      const updated = formatRowsForSession(rows);
       return { ...prev, rows: updated };
     });
   };
@@ -1589,7 +1669,7 @@ export default function App() {
       } else {
         rows = [{ n: "", L: "", W: "" }];
       }
-      return { ...prev, rows: withTrailingEmpty(rows) };
+      return { ...prev, rows: formatRowsForSession(rows) };
     });
     if (hasContent) {
       setDeletedUndo({ row: { ...targetRow }, index: idx });
@@ -1603,6 +1683,13 @@ export default function App() {
   const handleUndoDelete = () => {
     if (!deletedUndo) return;
     const { row, index } = deletedUndo;
+    const filledCount = state.rows.filter((r) => r.L || r.W || r.p || r.n).length;
+    if (isGuest && filledCount >= GUEST_MAX_WINDOWS) {
+      promptGuestSignUp(
+        "جرّبت حساب شباكين بنجاح! سجّل مجاناً بضغطة Google لإضافة شبابيك بلا حدود وتفعيل 7 أيام تجربة مجانية"
+      );
+      return;
+    }
     setState((prev) => {
       let rows = prev.rows.slice();
       // If all we had was the empty placeholder row, replace it cleanly
@@ -1612,13 +1699,22 @@ export default function App() {
         const insertAt = Math.min(index, rows.length);
         rows.splice(insertAt, 0, row);
       }
-      return { ...prev, rows: withTrailingEmpty(rows) };
+      return { ...prev, rows: formatRowsForSession(rows) };
     });
     setDeletedUndo(null);
     toast("تمت استعادة الشباك المحذوف ✓");
   };
 
   const handleAddEmptyRow = () => {
+    if (isGuest && state.rows.length >= GUEST_MAX_WINDOWS) {
+      const last = state.rows[state.rows.length - 1];
+      if (last && (last.L || last.W || last.p)) {
+        promptGuestSignUp(
+          "جرّبت حساب شباكين بنجاح! سجّل مجاناً بضغطة Google لإضافة شبابيك بلا حدود وتفعيل 7 أيام تجربة مجانية"
+        );
+        return;
+      }
+    }
     setDeletedUndo(null);
     setState((prev) => {
       const lastRow = prev.rows[prev.rows.length - 1];
@@ -1626,7 +1722,7 @@ export default function App() {
         lastRow && (lastRow.L || lastRow.W || lastRow.p)
           ? [...prev.rows, { n: "", L: "", W: "" }]
           : prev.rows;
-      return { ...prev, rows };
+      return { ...prev, rows: isGuest ? rows.slice(0, GUEST_MAX_WINDOWS) : rows };
     });
     window.setTimeout(() => {
       const cards = rowsBoxRef.current?.querySelectorAll(".wcard");
@@ -1648,13 +1744,20 @@ export default function App() {
       toast("اكتب شباكاً واحداً أولاً ثم انسخه");
       return;
     }
+    const filledCount = state.rows.filter((r) => r.L || r.W || r.p || r.n).length;
+    if (isGuest && filledCount >= GUEST_MAX_WINDOWS) {
+      promptGuestSignUp(
+        "جرّبت حساب شباكين بنجاح! سجّل مجاناً بضغطة Google لإضافة شبابيك بلا حدود وتفعيل 7 أيام تجربة مجانية"
+      );
+      return;
+    }
     const r = state.rows[lastValid];
     const copy: WindowRow = { n: "", L: r.L, W: r.W, q: r.q || "", p: r.p || "" };
     setDeletedUndo(null);
     setState((prev) => {
       const rows = prev.rows.slice();
       rows.splice(lastValid + 1, 0, copy);
-      return { ...prev, rows: withTrailingEmpty(rows) };
+      return { ...prev, rows: formatRowsForSession(rows) };
     });
     window.setTimeout(() => {
       const cards = rowsBoxRef.current?.querySelectorAll(".wcard");
@@ -1670,6 +1773,12 @@ export default function App() {
     const validCount = state.rows.filter((r) => r.L || r.W || r.p || r.n).length;
     if (!validCount) {
       toast("اكتب شباكاً واحداً أولاً ثم انسخه");
+      return;
+    }
+    if (isGuest && validCount >= GUEST_MAX_WINDOWS) {
+      promptGuestSignUp(
+        "جرّبت حساب شباكين بنجاح! سجّل مجاناً بضغطة Google لإضافة شبابيك بلا حدود وتفعيل 7 أيام تجربة مجانية"
+      );
       return;
     }
     setCopyNumVal("");
@@ -1692,6 +1801,14 @@ export default function App() {
       toast("أدخل رقم شباك صحيحاً من القائمة");
       return;
     }
+    const filledCount = state.rows.filter((r) => r.L || r.W || r.p || r.n).length;
+    if (isGuest && filledCount >= GUEST_MAX_WINDOWS) {
+      setCopyByNumOpen(false);
+      promptGuestSignUp(
+        "جرّبت حساب شباكين بنجاح! سجّل مجاناً بضغطة Google لإضافة شبابيك بلا حدود وتفعيل 7 أيام تجربة مجانية"
+      );
+      return;
+    }
     const src = state.rows[copyTargetIdx];
     const copy: WindowRow = {
       n: src.n,
@@ -1705,7 +1822,7 @@ export default function App() {
     setState((prev) => {
       const cleaned = prev.rows.filter((r, i) => i < prev.rows.length - 1 || r.L || r.W || r.p || r.n);
       insertedIdx = cleaned.length;
-      return { ...prev, rows: withTrailingEmpty([...cleaned, copy]) };
+      return { ...prev, rows: formatRowsForSession([...cleaned, copy]) };
     });
     setCopyByNumOpen(false);
     window.setTimeout(() => {
@@ -1792,13 +1909,13 @@ export default function App() {
     setDeletedUndo(null);
     setOpenPendingBarIdx(null);
     setEditingNameIdx(null);
-    setState((prev) => ({ ...prev, rows: withTrailingEmpty(kept) }));
+    setState((prev) => ({ ...prev, rows: formatRowsForSession(kept) }));
     toast(`تم حذف ${removed} ${removed === 1 ? "صف فارغ" : "صفوف فارغة"}`);
   };
 
   const handleRemovePendingRows = (indices: Set<number>) => {
     const filtered = state.rows.filter((_, i) => !indices.has(i));
-    const updatedRows = withTrailingEmpty(filtered.length ? filtered : [{ n: "", L: "", W: "" }]);
+    const updatedRows = formatRowsForSession(filtered.length ? filtered : [{ n: "", L: "", W: "" }]);
     setDeletedUndo(null);
     setOpenPendingBarIdx(null);
     setEditingNameIdx(null);
@@ -1886,22 +2003,43 @@ export default function App() {
       toast("لم أجد أسطراً بالشكل: طول عرض");
       return;
     }
+    const existingFilled = state.rows.filter((r) => r.L || r.W || r.p || r.n).length;
+    if (isGuest && existingFilled >= GUEST_MAX_WINDOWS) {
+      promptGuestSignUp(
+        "جرّبت حساب شباكين بنجاح! سجّل مجاناً بضغطة Google لإضافة شبابيك بلا حدود وتفعيل 7 أيام تجربة مجانية"
+      );
+      return;
+    }
+    const overflowGuest = isGuest && existingFilled + out.length > GUEST_MAX_WINDOWS;
+    const allowedOut = isGuest ? out.slice(0, Math.max(0, GUEST_MAX_WINDOWS - existingFilled)) : out;
     setDeletedUndo(null);
     setState((prev) => {
       const kept = prev.rows.filter((r) => r.L || r.W || r.p || r.n);
-      const added: WindowRow[] = out.map((item) => ({
+      const added: WindowRow[] = allowedOut.map((item) => ({
         n: item.n,
         L: fmt(item.L, prev.unit),
         W: fmt(item.W, prev.unit),
       }));
-      return { ...prev, rows: withTrailingEmpty([...kept, ...added]) };
+      return { ...prev, rows: formatRowsForSession([...kept, ...added]) };
     });
     setPasteText("");
-    toast(`تمت إضافة ${out.length} شباك`);
+    if (overflowGuest) {
+      promptGuestSignUp(
+        "تمت إضافة شباكين فقط في وضع التجربة الفورية. سجّل مجاناً بضغطة Google لإضافة باقي الشبابيك بلا حدود"
+      );
+      return;
+    }
+    toast(`تمت إضافة ${allowedOut.length} شباك`);
   };
 
   // ---------- Projects Management ----------
   const handleSaveCurrentProject = async () => {
+    if (isGuest) {
+      promptGuestSignUp(
+        "سجّل حساب ورشتك مجاناً بضغطة Google لحفظ المشاريع سحابياً وتصدير حتى 3 ملفات PDF مجاناً"
+      );
+      return;
+    }
     const name = clean(newProjName).trim();
     if (!name) {
       toast("اكتب اسم المشروع أولاً");
@@ -2093,6 +2231,12 @@ export default function App() {
   };
 
   const addCustomField = (group = "") => {
+    if (isGuest) {
+      promptGuestSignUp(
+        "سجّل حساب ورشتك مجاناً بضغطة Google لإضافة خانات وعلاقات مخصصة وحفظ إعداداتك"
+      );
+      return;
+    }
     const existingForType = (state.custom[state.type] || []).length;
     if (
       planLimits.maxCustomFieldsPerType >= 0 &&
@@ -2764,6 +2908,12 @@ export default function App() {
 
   // ---------- Step 1 Type Actions ----------
   const handleCreateType = () => {
+    if (isGuest) {
+      promptGuestSignUp(
+        "سجّل حساب ورشتك مجاناً بضغطة Google لإضافة أنواع شبابيك مخصصة وحفظها سحابياً"
+      );
+      return;
+    }
     if (planLimits.maxCustomTypes === 0) {
       toast(
         "باقتك الحالية لا تسمح بإضافة أنواع شبابيك جديدة (الأنواع الأساسية الأربعة فقط). قم بترقية الباقة.",
@@ -3077,6 +3227,12 @@ export default function App() {
   };
 
   const handleExportXlsx = async (mode: "save" | "share") => {
+    if (isGuest) {
+      promptGuestSignUp(
+        "سجّل مجاناً بضغطة Google لتصدير ومشاركة حتى 3 ملفات PDF مجاناً خلال التجربة، أو ترقية للباقة الاحترافية لملفات Excel"
+      );
+      return;
+    }
     if (!canExportFiles) {
       toast(
         "حفظ ومشاركة ملفات Excel غير متاح في الفترة التجريبية أو الباقة الأساسية. قم بالترقية للباقة الاحترافية.",
@@ -3120,6 +3276,12 @@ export default function App() {
 
   // ---------- Excel Import (.xlsx) ----------
   const openXlsxImport = () => {
+    if (isGuest) {
+      promptGuestSignUp(
+        "سجّل حساب ورشتك مجاناً بضغطة Google لاستيراد البيانات وحفظ المشاريع سحابياً"
+      );
+      return;
+    }
     if (!canExportFiles) {
       toast(
         "استيراد الأنواع والقياسات من Excel غير متاح في الفترة التجريبية أو الباقة الأساسية (يتاح نسخ ولصق القياسات فقط). قم بالترقية للباقة الاحترافية.",
@@ -3301,10 +3463,18 @@ export default function App() {
   };
 
   const handleExportPdf = async (mode: "save" | "share") => {
-    if (!canExportFiles) {
+    if (isGuest) {
+      promptGuestSignUp(
+        "سجّل مجاناً بضغطة Google لتصدير ومشاركة حتى 3 ملفات PDF مجاناً خلال التجربة"
+      );
+      return;
+    }
+    if (!canExportPdf) {
       toast(
-        "حفظ ومشاركة ملفات PDF غير متاح في الفترة التجريبية أو الباقة الأساسية. قم بالترقية للباقة الاحترافية.",
-        4000
+        isTrialActive && trialPdfRemaining === 0
+          ? `استنفدت الـ ${TRIAL_FREE_PDF_EXPORTS} ملفات PDF المجانية في الفترة التجريبية. فعّل الباقة الاحترافية لتصدير PDF وExcel بلا حدود.`
+          : "حفظ ومشاركة ملفات PDF غير متاح في باقتك الحالية. قم بالترقية للباقة الاحترافية.",
+        4500
       );
       setSubModalOpen(true);
       return;
@@ -3313,7 +3483,7 @@ export default function App() {
       toast("لا توجد نتائج للتصدير");
       return;
     }
-    toast("جارٍ تجهيز ملف PDF نصي خفيف…", 1800);
+    toast("جارٍ تجهيز كشف القص (PDF)…", 1800);
     try {
       const blob = await buildPdf({
         project: pjName,
@@ -3331,10 +3501,89 @@ export default function App() {
         areaTotals: res.areaTotals,
         ownerName: (tenant?.workshopName || tenant?.displayName || authUser?.displayName || "").trim(),
         ownerPhone: (tenant?.phone || "").trim(),
+        hidePlatformBranding: hidePdfPlatformBranding,
       });
       await saveBlob(blob, `${fnBase()}.pdf`, "application/pdf", mode);
+      if (!canExportFiles && isTrialActive && authUser) {
+        const used = incrementTrialPdfExportsUsed(authUser.uid);
+        setTrialPdfUsed(used);
+        const rem = Math.max(0, TRIAL_FREE_PDF_EXPORTS - used);
+        toast(`تم تصدير ملف PDF بنجاح — متبقي لك ${rem} من ${TRIAL_FREE_PDF_EXPORTS} ملفات PDF مجانية في التجربة`, 4200);
+      }
     } catch {
       toast("تعذّر إنشاء ملف PDF");
+    }
+  };
+
+  const handleExportCustomerQuotePdf = async (mode: "save" | "share") => {
+    if (isGuest) {
+      promptGuestSignUp(
+        "سجّل مجاناً بضغطة Google لتصدير عرض سعر فني ومالي للزبون (حتى 3 ملفات PDF مجاناً خلال التجربة)"
+      );
+      return;
+    }
+    if (!canExportPdf) {
+      toast(
+        isTrialActive && trialPdfRemaining === 0
+          ? `استنفدت الـ ${TRIAL_FREE_PDF_EXPORTS} ملفات PDF المجانية في الفترة التجريبية. فعّل الباقة الاحترافية لتصدير عروض الأسعار وكشوفات القص بلا حدود.`
+          : "تصدير عرض السعر (PDF) غير متاح في باقتك الحالية. قم بالترقية للباقة الاحترافية.",
+        4500
+      );
+      setSubModalOpen(true);
+      return;
+    }
+    if (!res.data.length) {
+      toast("لا توجد شبابيك لتجهيز عرض السعر");
+      return;
+    }
+    toast("جارٍ تجهيز عرض السعر للزبون (PDF)…", 1800);
+    try {
+      const unitToM = state.unit === "m" ? 1 : state.unit === "cm" ? 0.01 : 0.001;
+      const quoteRows = res.data.map((d) => {
+        const q = Math.max(1, d.q || 1);
+        const areaSqM =
+          typeof d.L === "number" && typeof d.W === "number" && d.L > 0 && d.W > 0
+            ? d.L * unitToM * (d.W * unitToM) * q
+            : 0;
+        const lineTotalJod =
+          estimatedQuoteJod && areaSqM > 0 ? areaSqM * estimatedQuoteJod.pricePerSqm : null;
+        return {
+          num: d.n,
+          label: d.nm.trim() || `شباك ${d.n}`,
+          lengthVal: d.L === null ? "—" : fmt(d.L, state.unit),
+          widthVal: d.W === null ? "—" : fmt(d.W, state.unit),
+          qty: q,
+          areaSqM,
+          lineTotalJod,
+        };
+      });
+      const blob = await buildCustomerQuotePdf({
+        project: pjName,
+        type: res.type,
+        unit: UFULL[state.unit],
+        date: dstr(),
+        color: specColor.trim() || undefined,
+        glass: specGlass.trim() || undefined,
+        notes: specNotes.trim() || undefined,
+        pricePerSqm: estimatedQuoteJod ? estimatedQuoteJod.pricePerSqm : null,
+        totalAreaSqM: totalOpeningSqM,
+        totalWindowsCount: res.data.length,
+        totalPiecesCount: res.hasQ ? res.qtotal : res.data.length,
+        totalJod: estimatedQuoteJod ? estimatedQuoteJod.totalJod : null,
+        rows: quoteRows,
+        ownerName: (tenant?.workshopName || tenant?.displayName || authUser?.displayName || "").trim(),
+        ownerPhone: (tenant?.phone || "").trim(),
+        hidePlatformBranding: hidePdfPlatformBranding,
+      });
+      await saveBlob(blob, `عرض_سعر_${fnBase()}.pdf`, "application/pdf", mode);
+      if (!canExportFiles && isTrialActive && authUser) {
+        const used = incrementTrialPdfExportsUsed(authUser.uid);
+        setTrialPdfUsed(used);
+        const rem = Math.max(0, TRIAL_FREE_PDF_EXPORTS - used);
+        toast(`تم تصدير عرض السعر بنجاح — متبقي لك ${rem} من ${TRIAL_FREE_PDF_EXPORTS} ملفات PDF مجانية في التجربة`, 4200);
+      }
+    } catch {
+      toast("تعذّر إنشاء عرض السعر (PDF)");
     }
   };
 
@@ -3399,6 +3648,12 @@ export default function App() {
 
   // Backup & Restore JSON
   const handleBackupSave = () => {
+    if (isGuest) {
+      promptGuestSignUp(
+        "سجّل حساب ورشتك مجاناً بضغطة Google لحفظ النسخ الاحتياطية ومشاريعك سحابياً"
+      );
+      return;
+    }
     if (!canExportFiles) {
       toast(
         "تصدير نسخة احتياطية للأنواع والعلاقات غير متاح في الفترة التجريبية أو الباقة الأساسية. قم بالترقية للباقة الاحترافية.",
@@ -3425,6 +3680,12 @@ export default function App() {
   const handleBackupFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
     e.target.value = "";
+    if (isGuest) {
+      promptGuestSignUp(
+        "سجّل حساب ورشتك مجاناً بضغطة Google لاستيراد النسخ الاحتياطية"
+      );
+      return;
+    }
     if (!canExportFiles) {
       toast(
         "استيراد الأنواع والعلاقات من ملف غير متاح في الفترة التجريبية أو الباقة الأساسية. قم بالترقية للباقة الاحترافية.",
@@ -4212,7 +4473,7 @@ export default function App() {
     );
   }
 
-  if (!authUser) {
+  if (!authUser && guestAuthOpen) {
     return (
       <>
         {showSplash && <Splash onDone={() => setShowSplash(false)} />}
@@ -4221,6 +4482,7 @@ export default function App() {
           onEmailSignIn={handleEmailSignIn}
           onEmailSignUp={handleEmailSignUp}
           onForgotPassword={handleForgotPassword}
+          onContinueAsGuest={() => setGuestAuthOpen(false)}
           plans={plans}
           config={platformConfig}
           authError={authError}
@@ -4233,95 +4495,97 @@ export default function App() {
     );
   }
 
-  // بوابة إلزامية لتوثيق البريد الإلكتروني قبل إنشاء حساب الورشة أو بدء التجربة المجانية
-  if (!emailVerifiedFlag) {
-    return (
-      <>
-        {showSplash && <Splash onDone={() => setShowSplash(false)} />}
-        <EmailVerificationGate
-          user={authUser}
-          onResendVerification={handleResendVerification}
-          onCheckVerified={handleCheckVerified}
-          onSignOut={handleSignOut}
-        />
-        <div id="toast" role="status" aria-live="polite" className={toastOn ? "on" : ""}>
-          {toastMsg}
-        </div>
-      </>
-    );
-  }
-
-  if (!tenantLoaded) {
-    return (
-      <>
-        {showSplash && <Splash onDone={() => setShowSplash(false)} />}
-        <div className="saas-gate-wrap" dir="rtl">
-          <div className="saas-gate-card" style={{ textAlign: "center" }}>
-            <h2>جارٍ تحميل بيانات الورشة والاشتراك...</h2>
-            <p className="saas-gate-sub">يرجى الانتظار لحظة</p>
+  if (authUser) {
+    // بوابة إلزامية لتوثيق البريد الإلكتروني قبل إنشاء حساب الورشة أو بدء التجربة المجانية
+    if (!emailVerifiedFlag) {
+      return (
+        <>
+          {showSplash && <Splash onDone={() => setShowSplash(false)} />}
+          <EmailVerificationGate
+            user={authUser}
+            onResendVerification={handleResendVerification}
+            onCheckVerified={handleCheckVerified}
+            onSignOut={handleSignOut}
+          />
+          <div id="toast" role="status" aria-live="polite" className={toastOn ? "on" : ""}>
+            {toastMsg}
           </div>
-        </div>
-      </>
-    );
-  }
+        </>
+      );
+    }
 
-  if (!tenant) {
-    return (
-      <>
-        {showSplash && <Splash onDone={() => setShowSplash(false)} />}
-        <div className="saas-gate-wrap" dir="rtl">
-          <div className="saas-gate-card">
-            <h2>تعذر تحميل بيانات الورشة والاشتراك</h2>
-            <p className="saas-gate-sub">
-              لضمان حماية حسابك وصلاحية الاشتراك، لا يمكن فتح الحاسبة قبل التحقق من بيانات الورشة. تأكد من الاتصال بالإنترنت ثم أعد المحاولة.
-            </p>
-            {authError && <div className="saas-err-box">{authError}</div>}
-            <div className="saas-action-stack">
-              <button
-                type="button"
-                className="btn p full"
-                onClick={() => setTenantRetryNonce((n) => n + 1)}
-              >
-                إعادة المحاولة الآن
-              </button>
-              <button
-                type="button"
-                className="btn sm r full"
-                onClick={() => void handleSignOut()}
-              >
-                تسجيل الخروج
-              </button>
+    if (!tenantLoaded) {
+      return (
+        <>
+          {showSplash && <Splash onDone={() => setShowSplash(false)} />}
+          <div className="saas-gate-wrap" dir="rtl">
+            <div className="saas-gate-card" style={{ textAlign: "center" }}>
+              <h2>جارٍ تحميل بيانات الورشة والاشتراك...</h2>
+              <p className="saas-gate-sub">يرجى الانتظار لحظة</p>
             </div>
           </div>
-        </div>
-        <div id="toast" role="status" aria-live="polite" className={toastOn ? "on" : ""}>
-          {toastMsg}
-        </div>
-      </>
-    );
-  }
+        </>
+      );
+    }
 
-  if (!tenantAccess.allowed) {
-    return (
-      <>
-        <SubscriptionModal
-          locked={true}
-          user={authUser}
-          tenant={tenant}
-          access={tenantAccess}
-          plans={plans}
-          config={platformConfig}
-          myRequests={myRequests}
-          myRequestsStatus={myRequestsStatus}
-          onRefreshAccount={refreshAccountState}
-          onSignOut={handleSignOut}
-          onToast={toast}
-        />
-        <div id="toast" role="status" aria-live="polite" className={toastOn ? "on" : ""}>
-          {toastMsg}
-        </div>
-      </>
-    );
+    if (!tenant) {
+      return (
+        <>
+          {showSplash && <Splash onDone={() => setShowSplash(false)} />}
+          <div className="saas-gate-wrap" dir="rtl">
+            <div className="saas-gate-card">
+              <h2>تعذر تحميل بيانات الورشة والاشتراك</h2>
+              <p className="saas-gate-sub">
+                لضمان حماية حسابك وصلاحية الاشتراك، لا يمكن فتح الحاسبة قبل التحقق من بيانات الورشة. تأكد من الاتصال بالإنترنت ثم أعد المحاولة.
+              </p>
+              {authError && <div className="saas-err-box">{authError}</div>}
+              <div className="saas-action-stack">
+                <button
+                  type="button"
+                  className="btn p full"
+                  onClick={() => setTenantRetryNonce((n) => n + 1)}
+                >
+                  إعادة المحاولة الآن
+                </button>
+                <button
+                  type="button"
+                  className="btn sm r full"
+                  onClick={() => void handleSignOut()}
+                >
+                  تسجيل الخروج
+                </button>
+              </div>
+            </div>
+          </div>
+          <div id="toast" role="status" aria-live="polite" className={toastOn ? "on" : ""}>
+            {toastMsg}
+          </div>
+        </>
+      );
+    }
+
+    if (!tenantAccess.allowed) {
+      return (
+        <>
+          <SubscriptionModal
+            locked={true}
+            user={authUser}
+            tenant={tenant}
+            access={tenantAccess}
+            plans={plans}
+            config={platformConfig}
+            myRequests={myRequests}
+            myRequestsStatus={myRequestsStatus}
+            onRefreshAccount={refreshAccountState}
+            onSignOut={handleSignOut}
+            onToast={toast}
+          />
+          <div id="toast" role="status" aria-live="polite" className={toastOn ? "on" : ""}>
+            {toastMsg}
+          </div>
+        </>
+      );
+    }
   }
 
   return (
@@ -4410,7 +4674,35 @@ export default function App() {
 
           <p className="top-sub">حاسبة قياسات الشبابيك — أدخل المقاسات واحصل على جدول القصّ جاهزاً</p>
 
-          {/* شريط الحساب والاشتراك والإدارة */}
+          {/* شريط الحساب والاشتراك والإدارة أو وضع التجربة الفورية */}
+          {isGuest && (
+            <div className="saas-top-bar">
+              <div className="saas-top-info">
+                <span className="saas-top-name">وضع التجربة الفورية</span>
+                <span className="saas-status-tag st-trialing">متاح تجربة شباكين بدون تسجيل</span>
+              </div>
+              <div className="saas-top-acts">
+                <button
+                  type="button"
+                  className="saas-pill-btn upgrade"
+                  onClick={() => setGuestAuthOpen(true)}
+                >
+                  <Shield className="ico-xs" aria-hidden="true" />
+                  <span>تسجيل مجاني بضغطة Google (7 أيام + 3 PDF)</span>
+                </button>
+                <button
+                  type="button"
+                  className="saas-pill-btn"
+                  title="شروط الاستخدام وإخلاء المسؤولية"
+                  aria-label="شروط الاستخدام وإخلاء المسؤولية"
+                  onClick={() => setTermsModalOpen(true)}
+                >
+                  <FileText className="ico-xs" aria-hidden="true" />
+                  <span>الشروط</span>
+                </button>
+              </div>
+            </div>
+          )}
           {tenant && (
             <div className="saas-top-bar">
               <div className="saas-top-info">
@@ -4992,9 +5284,15 @@ export default function App() {
                   <button
                     type="button"
                     className="btn sm p"
-                    onClick={() => setSubModalOpen(true)}
+                    onClick={() => {
+                      if (isGuest) {
+                        setGuestAuthOpen(true);
+                      } else {
+                        setSubModalOpen(true);
+                      }
+                    }}
                   >
-                    ترقية
+                    {isGuest ? "تسجيل مجاني" : "ترقية"}
                   </button>
                 </div>
               )}
@@ -6920,14 +7218,40 @@ export default function App() {
             )}
           </div>
 
-          {!canExportFiles && (
+          {isGuest ? (
             <div className="saas-export-lock">
-              <Lock className="ico-sm" aria-hidden="true" />
+              <Shield className="ico-sm" aria-hidden="true" />
               <div>
-                <b>تصدير واستيراد الملفات (PDF / Excel / CSV) مقفل في حسابك الحالي</b>
+                <b>سجّل مجاناً بضغطة Google لتصدير PDF</b>
                 <small>
-                  الباقة الأساسية والفترة التجريبية تتيحان نسخ ولصق القياسات فقط. قم بالترقية
-                  للباقة الاحترافية لتفعيل استيراد وتصدير الأنواع والقياسات.
+                  احصل فوراً على 7 أيام تجربة مجانية مع {TRIAL_FREE_PDF_EXPORTS} تصديرات PDF مجانية
+                  (كشف قص المشغل أو عرض سعر للزبون) وحفظ مشاريعك سحابياً.
+                </small>
+              </div>
+              <button
+                type="button"
+                className="btn sm p"
+                onClick={() => {
+                  setSaveOpen(false);
+                  setGuestAuthOpen(true);
+                }}
+              >
+                تسجيل مجاني
+              </button>
+            </div>
+          ) : isTrialActive ? (
+            <div className="saas-export-lock">
+              <FileText className="ico-sm" aria-hidden="true" />
+              <div>
+                <b>
+                  {trialPdfRemaining > 0
+                    ? `متاح لك في التجربة المجانية: ${trialPdfRemaining} من ${TRIAL_FREE_PDF_EXPORTS} ملفات PDF مجانية`
+                    : `استنفدت الـ ${TRIAL_FREE_PDF_EXPORTS} ملفات PDF المجانية في التجربة`}
+                </b>
+                <small>
+                  {trialPdfRemaining > 0
+                    ? "يمكنك تجربة تصدير كشف قص المشغل أو عرض سعر للزبون بصيغة PDF. تصدير Excel متاح بدءاً من الباقة الاحترافية."
+                    : "فعّل الباقة الاحترافية لتصدير PDF وExcel بلا حدود مع إزالة سطر العلامة من باقة الورش والمصانع."}
                 </small>
               </div>
               <button
@@ -6941,24 +7265,111 @@ export default function App() {
                 ترقية
               </button>
             </div>
-          )}
+          ) : !canExportFiles ? (
+            <div className="saas-export-lock">
+              <Lock className="ico-sm" aria-hidden="true" />
+              <div>
+                <b>تصدير واستيراد الملفات (PDF / Excel / CSV) مقفل في حسابك الحالي</b>
+                <small>
+                  الباقة الأساسية تتيح نسخ ولصق القياسات فقط. قم بالترقية للباقة الاحترافية لتفعيل
+                  كشوفات PDF وعروض الأسعار وملفات Excel.
+                </small>
+              </div>
+              <button
+                type="button"
+                className="btn sm p"
+                onClick={() => {
+                  setSaveOpen(false);
+                  setSubModalOpen(true);
+                }}
+              >
+                ترقية
+              </button>
+            </div>
+          ) : null}
 
+          <div style={{ fontSize: 12.5, fontWeight: 800, color: "var(--mut)", marginBottom: 6 }}>
+            1) كشف قص المشغل (PDF — كامل المقاسات والمعادلات)
+          </div>
           <div className="svgrid">
             <button
               type="button"
-              className={`btn p${!canExportFiles ? " export-locked" : ""}`}
+              className={`btn p${!canExportPdf ? " export-locked" : ""}`}
               onClick={() => {
                 setSaveOpen(false);
                 handleExportPdf("save");
               }}
             >
-              {canExportFiles ? (
+              {canExportPdf ? (
                 <FileText className="ico-sm" aria-hidden="true" />
               ) : (
                 <Lock className="ico-sm" aria-hidden="true" />
               )}
-              حفظ PDF
+              حفظ كشف القص (PDF)
             </button>
+            <button
+              type="button"
+              className={`btn g${!canExportPdf ? " export-locked" : ""}`}
+              onClick={() => {
+                setSaveOpen(false);
+                handleExportPdf("share");
+              }}
+            >
+              {canExportPdf ? (
+                <Share2 className="ico-sm" aria-hidden="true" />
+              ) : (
+                <Lock className="ico-sm" aria-hidden="true" />
+              )}
+              مشاركة كشف القص
+            </button>
+          </div>
+
+          <div style={{ fontSize: 12.5, fontWeight: 800, color: "var(--pri)", margin: "10px 0 6px" }}>
+            2) عرض سعر للزبون — بدون معادلات القص (PDF)
+          </div>
+          {!estimatedQuoteJod && (
+            <div style={{ fontSize: 11.5, color: "var(--mut)", marginBottom: 6 }}>
+              أدخل سعر المتر المربع في «تفاصيل التنفيذ والتسعير السريع» أعلاه لإظهار التسعير التلقائي في العرض.
+            </div>
+          )}
+          <div className="svgrid">
+            <button
+              type="button"
+              className={`btn p${!canExportPdf ? " export-locked" : ""}`}
+              style={canExportPdf ? { background: "#059669", borderColor: "#059669" } : undefined}
+              onClick={() => {
+                setSaveOpen(false);
+                handleExportCustomerQuotePdf("save");
+              }}
+            >
+              {canExportPdf ? (
+                <FileText className="ico-sm" aria-hidden="true" />
+              ) : (
+                <Lock className="ico-sm" aria-hidden="true" />
+              )}
+              حفظ عرض سعر للزبون
+            </button>
+            <button
+              type="button"
+              className={`btn g${!canExportPdf ? " export-locked" : ""}`}
+              onClick={() => {
+                setSaveOpen(false);
+                handleExportCustomerQuotePdf("share");
+              }}
+            >
+              {canExportPdf ? (
+                <Share2 className="ico-sm" aria-hidden="true" />
+              ) : (
+                <Lock className="ico-sm" aria-hidden="true" />
+              )}
+              مشاركة عرض سعر للزبون
+            </button>
+          </div>
+
+          <div style={{ fontSize: 12.5, fontWeight: 800, color: "var(--mut)", margin: "10px 0 6px" }}>
+            3) ملفات Excel (للباقة الاحترافية فأعلى)
+          </div>
+          <div className="svgrid">
             <button
               type="button"
               className={`btn p${!canExportFiles ? " export-locked" : ""}`}
@@ -6973,21 +7384,6 @@ export default function App() {
                 <Lock className="ico-sm" aria-hidden="true" />
               )}
               حفظ إكسل
-            </button>
-            <button
-              type="button"
-              className={`btn g${!canExportFiles ? " export-locked" : ""}`}
-              onClick={() => {
-                setSaveOpen(false);
-                handleExportPdf("share");
-              }}
-            >
-              {canExportFiles ? (
-                <Share2 className="ico-sm" aria-hidden="true" />
-              ) : (
-                <Lock className="ico-sm" aria-hidden="true" />
-              )}
-              مشاركة PDF
             </button>
             <button
               type="button"
@@ -7049,6 +7445,13 @@ export default function App() {
               type="button"
               className={`btn w${!canExportFiles ? " export-locked" : ""}`}
               onClick={() => {
+                if (isGuest) {
+                  setSaveOpen(false);
+                  promptGuestSignUp(
+                    "سجّل مجاناً بضغطة Google لتصدير ملفات PDF، أو ترقية للباقة الاحترافية لتصدير CSV وExcel"
+                  );
+                  return;
+                }
                 if (!canExportFiles) {
                   toast(
                     "تصدير ملفات CSV غير متاح في الفترة التجريبية أو الباقة الأساسية (يتاح نسخ القياسات فقط). قم بالترقية للباقة الاحترافية.",

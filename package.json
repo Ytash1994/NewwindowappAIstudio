@@ -15,6 +15,7 @@
     "rules:lint": "eslint firestore.rules",
     "test:calc": "tsx tests/calc.regression.test.ts",
     "test:security": "tsx tests/security.logic.test.ts",
+    "test:cro": "bun tests/cro.features.test.ts",
     "test:staging:isolation": "tsx tests/staging.isolation.test.ts",
     "test:rules:emulator": "firebase emulators:exec --only firestore \"tsx tests/firestore.rules.emulator.test.ts\"",
     "test:rules:direct": "tsx tests/firestore.rules.emulator.test.ts"
