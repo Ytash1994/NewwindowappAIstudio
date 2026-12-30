@@ -22,6 +22,36 @@ export interface PdfExportInfo {
   areaTotals?: AreaTotalItem[];
   ownerName?: string;
   ownerPhone?: string;
+  hidePlatformBranding?: boolean;
+}
+
+export interface CustomerQuoteRow {
+  num: string;
+  label: string;
+  lengthVal: string;
+  widthVal: string;
+  qty: number;
+  areaSqM: number;
+  lineTotalJod: number | null;
+}
+
+export interface CustomerQuotePdfInfo {
+  project: string;
+  type: string;
+  unit: string;
+  date: string;
+  color?: string;
+  glass?: string;
+  notes?: string;
+  pricePerSqm: number | null;
+  totalAreaSqM: number;
+  totalWindowsCount: number;
+  totalPiecesCount: number;
+  totalJod: number | null;
+  rows: CustomerQuoteRow[];
+  ownerName?: string;
+  ownerPhone?: string;
+  hidePlatformBranding?: boolean;
 }
 
 interface FontBundle {
@@ -516,7 +546,8 @@ export async function buildPdf(
     });
     const footerName = (info.ownerName || "شُبَّاكِي").trim();
     const footerPhone = (info.ownerPhone || "").trim();
-    const maxFooterSideW = W / 2 - M - 55;
+    const showBranding = !info.hidePlatformBranding;
+    const maxFooterSideW = showBranding ? W / 2 - M - 125 : W / 2 - M - 55;
     if (footerName) {
       drawTextVisual(
         page,
@@ -530,7 +561,21 @@ export async function buildPdf(
         H
       );
     }
-    drawTextVisual(page, info.date, W / 2, H - 15, "center", fReg, 9.5, MUTED, H, false);
+    if (showBranding) {
+      drawTextVisual(
+        page,
+        "تم الإصدار بدقة عبر تطبيق شُبّاكي — Shubbaki",
+        W / 2,
+        H - 15,
+        "center",
+        fBold,
+        9,
+        hexToRgb("#475569"),
+        H
+      );
+    } else {
+      drawTextVisual(page, info.date, W / 2, H - 15, "center", fReg, 9.5, MUTED, H, false);
+    }
     if (footerPhone) {
       drawTextVisual(
         page,
@@ -817,6 +862,456 @@ export async function buildPdf(
       fReg,
       10,
       hexToRgb("#94a3b8"),
+      H
+    );
+  });
+
+  const pdfBytes = await pdfDoc.save();
+  return new Blob([new Uint8Array(pdfBytes)], { type: "application/pdf" });
+}
+
+export async function buildCustomerQuotePdf(
+  info: CustomerQuotePdfInfo,
+  customFontLoader?: (name: string) => Promise<Uint8Array>
+): Promise<Blob> {
+  // A4 portrait in PDF points: 595.28 x 841.89
+  const W = 595.28;
+  const H = 841.89;
+  const M = 28;
+  const CONTENT_W = W - 2 * M;
+  const FOOTER_Y = H - 34;
+  const CONTENT_BOTTOM = H - 48;
+
+  const pdfDoc = await PDFDocument.create();
+  pdfDoc.registerFontkit(fontkit);
+  pdfDoc.setTitle(sanitizeForPdf(info.project ? `عرض سعر - ${info.project}` : "عرض سعر شبابيك وألمنيوم"));
+  pdfDoc.setProducer("شُبّاكي — عرض سعر فني ومالي");
+
+  const bundle = await getFontBundle(customFontLoader);
+  const arReg = await pdfDoc.embedFont(bundle.arReg, { subset: true });
+  const arBold = await pdfDoc.embedFont(bundle.arBold, { subset: true });
+  const symReg = await pdfDoc.embedFont(bundle.symReg, { subset: true });
+  const symBold = await pdfDoc.embedFont(bundle.symBold, { subset: true });
+
+  const fReg: DualFont = { ar: arReg, sym: symReg };
+  const fBold: DualFont = { ar: arBold, sym: symBold };
+
+  const DARK_BG = hexToRgb("#0f172a");
+  const SUB_DARK = hexToRgb("#1e293b");
+  const ACCENT_BG = hexToRgb("#1d4ed8");
+  const ACCENT_LIGHT = hexToRgb("#eff6ff");
+  const ACCENT_BORDER = hexToRgb("#93c5fd");
+  const WHITE = rgb(1, 1, 1);
+  const INK = hexToRgb("#0f172a");
+  const MUTED = hexToRgb("#475569");
+  const LIGHT_MUTED = hexToRgb("#cbd5e1");
+  const STRIP_BG = hexToRgb("#f8fafc");
+  const HEAD_BG = hexToRgb("#e2e8f0");
+  const BORDER = hexToRgb("#cbd5e1");
+  const GOLD_SIG = hexToRgb("#92400e");
+  const TOTAL_BG = hexToRgb("#ecfdf5");
+  const TOTAL_BORDER = hexToRgb("#10b981");
+  const TOTAL_TX = hexToRgb("#065f46");
+
+  const hasPrice = typeof info.pricePerSqm === "number" && Number.isFinite(info.pricePerSqm) && info.pricePerSqm > 0;
+  const showBranding = !info.hidePlatformBranding;
+
+  interface QuoteCol {
+    w: number;
+    title: string;
+    pw: number;
+    l: number;
+    r: number;
+    cx: number;
+  }
+
+  const colDefs: { title: string; w: number }[] = hasPrice
+    ? [
+        { title: "رقم", w: 0.72 },
+        { title: "البيان / الموقع", w: 2.35 },
+        { title: "الطول", w: 0.95 },
+        { title: "العرض", w: 0.95 },
+        { title: "العدد", w: 0.68 },
+        { title: "المساحة (م²)", w: 1.05 },
+        { title: "الإجمالي (د.أ)", w: 1.2 },
+      ]
+    : [
+        { title: "رقم", w: 0.78 },
+        { title: "البيان / الموقع", w: 2.7 },
+        { title: "الطول", w: 1.05 },
+        { title: "العرض", w: 1.05 },
+        { title: "العدد", w: 0.72 },
+        { title: "المساحة (م²)", w: 1.2 },
+      ];
+
+  const sumW = colDefs.reduce((s, c) => s + c.w, 0);
+  let xr = W - M;
+  const cols: QuoteCol[] = colDefs.map((cd) => {
+    const pw = (cd.w / sumW) * CONTENT_W;
+    const o = { w: cd.w, title: cd.title, pw, l: xr - pw, r: xr, cx: xr - pw / 2 };
+    xr -= pw;
+    return o;
+  });
+
+  const pages: PDFPage[] = [];
+
+  const drawFooter = (page: PDFPage) => {
+    page.drawLine({
+      start: { x: M, y: H - FOOTER_Y },
+      end: { x: W - M, y: H - FOOTER_Y },
+      thickness: 0.8,
+      color: BORDER,
+    });
+    const footerName = (info.ownerName || "عرض سعر شبابيك وألمنيوم").trim();
+    const footerPhone = (info.ownerPhone || "").trim();
+    const maxSideW = showBranding ? CONTENT_W / 2 - 115 : CONTENT_W / 2 - 55;
+    if (footerName) {
+      drawTextVisual(
+        page,
+        truncateText(footerName, maxSideW, fBold, 9.5),
+        W - M,
+        H - 18,
+        "right",
+        fBold,
+        9.5,
+        GOLD_SIG,
+        H
+      );
+    }
+    if (showBranding) {
+      drawTextVisual(
+        page,
+        "تم الإصدار بدقة عبر تطبيق شُبّاكي — Shubbaki",
+        W / 2,
+        H - 18,
+        "center",
+        fBold,
+        8.2,
+        MUTED,
+        H
+      );
+    } else {
+      drawTextVisual(page, info.date, W / 2, H - 18, "center", fReg, 8.5, MUTED, H, false);
+    }
+    if (footerPhone) {
+      drawTextVisual(
+        page,
+        truncateText(footerPhone, maxSideW, fBold, 9.5),
+        M,
+        H - 18,
+        "left",
+        fBold,
+        9.5,
+        GOLD_SIG,
+        H,
+        false
+      );
+    }
+  };
+
+  const drawHeader = (page: PDFPage, isContinuation: boolean) => {
+    const headerH = isContinuation ? 56 : 86;
+    drawRectTop(page, M, 24, CONTENT_W, headerH, DARK_BG, undefined, 0, H);
+
+    // Subtle accent bar at bottom of header
+    drawRectTop(page, M, 24 + headerH - 4, CONTENT_W, 4, ACCENT_BG, undefined, 0, H);
+
+    // Badge top-left
+    const badgeW = 132;
+    drawRectTop(page, M + 14, isContinuation ? 38 : 38, badgeW, 26, SUB_DARK, ACCENT_BORDER, 0.8, H);
+    drawTextVisual(
+      page,
+      isContinuation ? "عرض سعر (تابع)" : "عرض سعر فني ومالي",
+      M + 14 + badgeW / 2,
+      51,
+      "center",
+      fBold,
+      10,
+      hexToRgb("#93c5fd"),
+      H
+    );
+
+    const workshopTitle = (info.ownerName || "عرض سعر شبابيك وألمنيوم").trim();
+    const maxTitleW = CONTENT_W - badgeW - 44;
+    let titleSize = isContinuation ? 15 : 18;
+    while (titleSize > 11 && measureTextWidth(workshopTitle, fBold, titleSize) > maxTitleW) {
+      titleSize -= 0.5;
+    }
+    drawTextVisual(page, workshopTitle, W - M - 16, isContinuation ? 50 : 48, "right", fBold, titleSize, WHITE, H);
+
+    if (!isContinuation) {
+      const projLabel = info.project.trim() ? `المشروع / العميل: ${info.project.trim()}` : "عرض سعر تقديري لتصنيع وتركيب الشبابيك";
+      drawTextVisual(
+        page,
+        truncateText(projLabel, maxTitleW, fReg, 11),
+        W - M - 16,
+        72,
+        "right",
+        fReg,
+        11,
+        LIGHT_MUTED,
+        H
+      );
+
+      const metaLine = [
+        `التاريخ: ${info.date}`,
+        ...(info.ownerPhone?.trim() ? [`هاتف: ${info.ownerPhone.trim()}`] : []),
+      ].join("   |   ");
+      drawTextVisual(
+        page,
+        truncateText(metaLine, maxTitleW, fReg, 9.5),
+        W - M - 16,
+        92,
+        "right",
+        fReg,
+        9.5,
+        hexToRgb("#94a3b8"),
+        H
+      );
+      drawTextVisual(page, info.date, M + 14 + badgeW / 2, 79, "center", fReg, 9.2, LIGHT_MUTED, H, false);
+    }
+
+    drawFooter(page);
+    return 24 + headerH + 14;
+  };
+
+  const addPage = (isContinuation: boolean) => {
+    const p = pdfDoc.addPage([W, H]);
+    pages.push(p);
+    const startY = drawHeader(p, isContinuation);
+    return { page: p, y: startY };
+  };
+
+  let { page: curPage, y: curY } = addPage(false);
+
+  // Specifications strip
+  const specItems: string[] = [
+    `النظام / القطاع: ${info.type}`,
+    `وحدة القياس: ${info.unit}`,
+    ...(info.color?.trim() ? [`اللون: ${info.color.trim()}`] : []),
+    ...(info.glass?.trim() ? [`الزجاج: ${info.glass.trim()}`] : []),
+  ];
+  const specLine1 = specItems.slice(0, 2).join("     |     ");
+  const specLine2 = specItems.slice(2).join("     |     ");
+  const stripH = specLine2 ? 46 : 30;
+  drawRectTop(curPage, M, curY, CONTENT_W, stripH, ACCENT_LIGHT, ACCENT_BORDER, 0.8, H);
+  drawTextVisual(
+    curPage,
+    truncateText(specLine1, CONTENT_W - 24, fBold, 10),
+    W - M - 12,
+    curY + 15,
+    "right",
+    fBold,
+    10,
+    INK,
+    H
+  );
+  if (specLine2) {
+    drawTextVisual(
+      curPage,
+      truncateText(specLine2, CONTENT_W - 24, fReg, 9.5),
+      W - M - 12,
+      curY + 33,
+      "right",
+      fReg,
+      9.5,
+      MUTED,
+      H
+    );
+  }
+  curY += stripH + 14;
+
+  // Table header helper
+  const TH = 28;
+  const RH = 24;
+  const drawTableHeader = (page: PDFPage, y0: number) => {
+    cols.forEach((c) => {
+      drawRectTop(page, c.l, y0, c.pw, TH, HEAD_BG, BORDER, 0.8, H);
+      drawCellText(page, c.title, c.cx, y0, TH, c.pw - 6, fBold, 9.5, INK, H, 2);
+    });
+    return y0 + TH;
+  };
+
+  curY = drawTableHeader(curPage, curY);
+
+  info.rows.forEach((row, idx) => {
+    if (curY + RH > CONTENT_BOTTOM) {
+      const next = addPage(true);
+      curPage = next.page;
+      curY = drawTableHeader(curPage, next.y);
+    }
+    const bg = idx % 2 === 1 ? STRIP_BG : WHITE;
+    const vals = hasPrice
+      ? [
+          row.num,
+          row.label,
+          row.lengthVal,
+          row.widthVal,
+          String(row.qty),
+          row.areaSqM.toFixed(2),
+          row.lineTotalJod !== null ? row.lineTotalJod.toFixed(2) : "—",
+        ]
+      : [row.num, row.label, row.lengthVal, row.widthVal, String(row.qty), row.areaSqM.toFixed(2)];
+
+    vals.forEach((val, ci) => {
+      const c = cols[ci];
+      drawRectTop(curPage, c.l, curY, c.pw, RH, bg, BORDER, 0.6, H);
+      drawCellText(
+        curPage,
+        val,
+        c.cx,
+        curY,
+        RH,
+        c.pw - 6,
+        ci === 0 || ci === 5 || ci === 6 ? fBold : fReg,
+        ci === 1 ? 9 : 9.5,
+        INK,
+        H,
+        ci === 1 ? 2 : 1
+      );
+    });
+    curY += RH;
+  });
+
+  // Financial Summary Card
+  const summaryH = hasPrice ? 96 : 68;
+  const notesText = (info.notes || "").trim();
+  const noteLines = notesText ? wrapTextLines(`ملاحظات وشروط التنفيذ: ${notesText}`, CONTENT_W - 24, fReg, 9.2).slice(0, 4) : [];
+  const notesH = noteLines.length > 0 ? 16 + noteLines.length * 14 : 0;
+  const sigH = 66;
+  const totalTailNeeded = 16 + summaryH + (notesH ? 12 + notesH : 0) + 18 + sigH;
+
+  if (curY + totalTailNeeded > CONTENT_BOTTOM) {
+    const next = addPage(true);
+    curPage = next.page;
+    curY = next.y;
+  } else {
+    curY += 16;
+  }
+
+  drawRectTop(curPage, M, curY, CONTENT_W, summaryH, TOTAL_BG, TOTAL_BORDER, 1, H);
+  drawTextVisual(curPage, "الملخص الفني والمالي", W - M - 14, curY + 18, "right", fBold, 11.5, TOTAL_TX, H);
+
+  const countText = `عدد الشبابيك: ${info.totalWindowsCount}${info.totalPiecesCount > info.totalWindowsCount ? ` (${info.totalPiecesCount} قطعة)` : ""}`;
+  drawTextVisual(curPage, countText, W - M - 14, curY + 38, "right", fReg, 10, INK, H);
+  drawTextVisual(
+    curPage,
+    `إجمالي المساحة: ${info.totalAreaSqM.toFixed(2)} م²`,
+    M + 14,
+    curY + 38,
+    "left",
+    fBold,
+    10.5,
+    INK,
+    H
+  );
+
+  if (hasPrice && info.totalJod !== null) {
+    curPage.drawLine({
+      start: { x: M + 14, y: H - (curY + 52) },
+      end: { x: W - M - 14, y: H - (curY + 52) },
+      thickness: 0.6,
+      color: TOTAL_BORDER,
+    });
+    drawTextVisual(
+      curPage,
+      `سعر المتر المربع: ${info.pricePerSqm!.toFixed(2)} د.أ`,
+      W - M - 14,
+      curY + 72,
+      "right",
+      fReg,
+      10,
+      MUTED,
+      H
+    );
+    drawTextVisual(
+      curPage,
+      `القيمة الإجمالية التقديرية: ${info.totalJod.toFixed(2)} دينار أردني`,
+      M + 14,
+      curY + 72,
+      "left",
+      fBold,
+      12.5,
+      TOTAL_TX,
+      H
+    );
+  } else {
+    drawTextVisual(
+      curPage,
+      "القيمة المالية الإجمالية: تُحدد بالاتفاق",
+      W - M - 14,
+      curY + 55,
+      "right",
+      fBold,
+      10,
+      MUTED,
+      H
+    );
+  }
+  curY += summaryH;
+
+  if (notesH > 0) {
+    curY += 12;
+    drawRectTop(curPage, M, curY, CONTENT_W, notesH, STRIP_BG, BORDER, 0.7, H);
+    noteLines.forEach((ln, idx) => {
+      drawTextVisual(curPage, ln, W - M - 12, curY + 14 + idx * 14, "right", fReg, 9.2, INK, H);
+    });
+    curY += notesH;
+  }
+
+  // Dual signature boxes
+  curY += 18;
+  const sigBoxW = (CONTENT_W - 24) / 2;
+  drawRectTop(curPage, W - M - sigBoxW, curY, sigBoxW, sigH, WHITE, BORDER, 0.8, H);
+  drawTextVisual(
+    curPage,
+    "توقيع وختم الورشة / المعرض",
+    W - M - sigBoxW / 2,
+    curY + 16,
+    "center",
+    fBold,
+    9.5,
+    INK,
+    H
+  );
+  curPage.drawLine({
+    start: { x: W - M - sigBoxW + 22, y: H - (curY + sigH - 14) },
+    end: { x: W - M - 22, y: H - (curY + sigH - 14) },
+    thickness: 0.6,
+    color: LIGHT_MUTED,
+  });
+
+  drawRectTop(curPage, M, curY, sigBoxW, sigH, WHITE, BORDER, 0.8, H);
+  drawTextVisual(
+    curPage,
+    "موافقة وتوقيع العميل",
+    M + sigBoxW / 2,
+    curY + 16,
+    "center",
+    fBold,
+    9.5,
+    INK,
+    H
+  );
+  curPage.drawLine({
+    start: { x: M + 22, y: H - (curY + sigH - 14) },
+    end: { x: M + sigBoxW - 22, y: H - (curY + sigH - 14) },
+    thickness: 0.6,
+    color: LIGHT_MUTED,
+  });
+
+  // Stamp page counts
+  const totalPages = pages.length;
+  pages.forEach((p, idx) => {
+    drawTextVisual(
+      p,
+      `صفحة ${idx + 1} من ${totalPages}`,
+      M + 14,
+      H - 39,
+      "left",
+      fReg,
+      8.5,
+      MUTED,
       H
     );
   });

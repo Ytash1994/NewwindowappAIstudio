@@ -10,6 +10,8 @@ export const TRIAL_MAX_CUSTOM_FIELDS_PER_TYPE = 2;
 export const LAUNCH_MAX_CUSTOM_TYPES = 10;
 export const DEFAULT_EXTRA_TYPES_PACK_SIZE = 5;
 export const DEFAULT_EXTRA_TYPES_PACK_PRICE_JOD = 10;
+export const GUEST_MAX_WINDOWS = 2;
+export const TRIAL_FREE_PDF_EXPORTS = 3;
 
 export type SubscriptionStatus =
   | "trialing"

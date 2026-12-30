@@ -264,3 +264,84 @@ export function saveScopedExportSpecs(
     // تجاهل امتلاء التخزين
   }
 }
+
+const GUEST_DRAFT_KEY = "shubbaki_guest_draft_v1";
+const TRIAL_PDF_COUNT_KEY = "winCalcTrialPdfCount_v1";
+
+export interface GuestDraftSnapshot {
+  state: AppState;
+  pjName: string;
+  specs: ExportSpecsDraft;
+  savedAt: number;
+}
+
+export function saveGuestDraft(snapshot: GuestDraftSnapshot, storage?: StorageLike): void {
+  const ss = storage ?? getSessionStorageSafe();
+  if (!ss) return;
+  try {
+    ss.setItem(GUEST_DRAFT_KEY, JSON.stringify(snapshot));
+  } catch {
+    // تجاهل امتلاء التخزين
+  }
+}
+
+export function consumeGuestDraft(storage?: StorageLike): GuestDraftSnapshot | null {
+  const ss = storage ?? getSessionStorageSafe();
+  if (!ss) return null;
+  try {
+    const raw = ss.getItem(GUEST_DRAFT_KEY);
+    if (!raw) return null;
+    ss.removeItem(GUEST_DRAFT_KEY);
+    const parsed = JSON.parse(raw) as Partial<GuestDraftSnapshot>;
+    if (!parsed || typeof parsed !== "object" || !parsed.state || typeof parsed.state !== "object") {
+      return null;
+    }
+    const specsRaw = (parsed.specs && typeof parsed.specs === "object" ? parsed.specs : {}) as Partial<ExportSpecsDraft>;
+    return {
+      state: parsed.state as AppState,
+      pjName: typeof parsed.pjName === "string" ? parsed.pjName.slice(0, 60) : "",
+      specs: {
+        color: typeof specsRaw.color === "string" ? specsRaw.color.slice(0, 80) : "",
+        glass: typeof specsRaw.glass === "string" ? specsRaw.glass.slice(0, 80) : "",
+        notes: typeof specsRaw.notes === "string" ? specsRaw.notes.slice(0, 160) : "",
+        pricePerSqm: typeof specsRaw.pricePerSqm === "string" ? specsRaw.pricePerSqm.slice(0, 24) : "",
+      },
+      savedAt: typeof parsed.savedAt === "number" && Number.isFinite(parsed.savedAt) ? parsed.savedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function getTrialPdfExportsUsed(uid: string | null | undefined, storage?: StorageLike): number {
+  const ls = getLocalStorageSafe(storage);
+  if (!ls || !uid) return 0;
+  try {
+    const raw = ls.getItem(getScopedKey(TRIAL_PDF_COUNT_KEY, uid));
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.floor(n);
+  } catch {
+    return 0;
+  }
+}
+
+export function incrementTrialPdfExportsUsed(uid: string | null | undefined, storage?: StorageLike): number {
+  const ls = getLocalStorageSafe(storage);
+  if (!ls || !uid) return 0;
+  const next = getTrialPdfExportsUsed(uid, ls) + 1;
+  try {
+    ls.setItem(getScopedKey(TRIAL_PDF_COUNT_KEY, uid), String(next));
+  } catch {
+    // تجاهل امتلاء التخزين
+  }
+  return next;
+}
+
+export function getTrialPdfExportsRemaining(
+  uid: string | null | undefined,
+  maxExports = 3,
+  storage?: StorageLike
+): number {
+  return Math.max(0, maxExports - getTrialPdfExportsUsed(uid, storage));
+}
