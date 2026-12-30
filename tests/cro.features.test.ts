@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { createDefaultState } from "../src/engine/calc";
+import { buildResults, createDefaultState, createRuntimeCatalog } from "../src/engine/calc";
+import { buildStep4ExportData } from "../src/components/Step4Workspace";
 import { buildCustomerQuotePdf, buildPdf } from "../src/export/pdf";
+import { buildLabelsPdf } from "../src/export/labelsPdf";
+import {
+  DEFAULT_ACCESSORY_RATES,
+  calculateAccessories,
+  optimizeStockBars,
+} from "../src/utils/workshopTools";
 import {
   consumeGuestDraft,
   getTrialPdfExportsRemaining,
@@ -116,24 +123,29 @@ async function runTests() {
     assert.equal(new TextDecoder().decode(whiteLabelBytes.slice(0, 5)), "%PDF-");
   });
 
-  await run("5. توليد عرض سعر للزبون PDF بدون معادلات قص داخلية (مع تسعير وبدونه)", async () => {
+  await run("5. توليد عرض سعر للزبون PDF بدون معادلات قص داخلية (مفصّل وبدون تسعير)", async () => {
     const pricedBlob = await buildCustomerQuotePdf(
       {
-        project: "فيلا أبو أحمد",
+        project: "شقة دابوق",
         type: "شباك 3 مجاري نظامي",
         unit: "سنتيمتر",
-        date: "29/12/2026",
+        date: "30/12/2026",
         color: "أسود مطفي",
-        glass: "دبل 24 مم عاكس",
+        glass: "دبل عاكس",
         notes: "يشمل التركيب والمناخل",
         pricePerSqm: 85,
-        totalAreaSqM: 3.6,
+        totalAreaSqM: 12.54,
         totalWindowsCount: 2,
-        totalPiecesCount: 2,
-        totalJod: 306,
+        totalPiecesCount: 5,
+        totalJod: 1115.9,
+        currency: "د.أ",
+        windowSubtotalJod: 1065.9,
+        installCostJod: 50,
+        discountPct: 0,
+        discountAmtJod: 0,
         rows: [
-          { num: "1", label: "الصالة", lengthVal: "150", widthVal: "120", qty: 1, areaSqM: 1.8, lineTotalJod: 153 },
-          { num: "2", label: "المجلس", lengthVal: "150", widthVal: "120", qty: 1, areaSqM: 1.8, lineTotalJod: 153 },
+          { num: "1", label: "صالة", lengthVal: "200", widthVal: "140", qty: 2, areaSqM: 5.6, lineTotalJod: 476 },
+          { num: "2", label: "غرف نوم", lengthVal: "150", widthVal: "120", qty: 3, areaSqM: 5.4, lineTotalJod: 459 },
         ],
         ownerName: "ورشة النخبة للألمنيوم",
         ownerPhone: "0791234567",
@@ -150,7 +162,7 @@ async function runTests() {
         project: "شقة عمّان",
         type: "واجهات 2.5 بدون صندوق",
         unit: "متر",
-        date: "29/12/2026",
+        date: "30/12/2026",
         pricePerSqm: null,
         totalAreaSqM: 2.4,
         totalWindowsCount: 1,
@@ -170,7 +182,65 @@ async function runTests() {
     assert.equal(new TextDecoder().decode(unpricedBytes.slice(0, 5)), "%PDF-");
   });
 
-  console.log(`\nاكتملت اختبارات ميزات الـ CRO وعرض السعر بنجاح (${passed}/${passed}).`);
+  await run("6. حاسبة القضبان (6م) وحاسبة الإكسسوارات وبيانات التبويب الرابع الموحدة", () => {
+    const s = createDefaultState();
+    s.unit = "cm";
+    s.type = "شباك 3 مجاري نظامي";
+    s.rows = [
+      { n: "صالة", L: "200", W: "140", q: "2", dir: "سحاب", color: "أسود مطفي", glass: "دبل عاكس" },
+      { n: "غرف نوم", L: "150", W: "120", q: "3", dir: "سحاب", color: "أسود مطفي", glass: "دبل شفاف" },
+    ];
+    s.pricing = {
+      windowRate: "85",
+      glassRate: "",
+      installCost: "50",
+      discountPct: "",
+      currency: "د.أ",
+    };
+    const cat = createRuntimeCatalog(s);
+    const res = buildResults(s);
+    const s4 = buildStep4ExportData(s, res, cat);
+
+    assert.equal(s4.pricing.windowAreaSqM, 12.54);
+    assert.equal(s4.pricing.winSubtotal, 1065.9);
+    assert.equal(s4.pricing.grandTotal, 1115.9);
+    assert.equal(s4.pricing.totalWindows, 5);
+
+    const plan = optimizeStockBars(
+      [
+        { lenCm: 170.5, winNum: "1" },
+        { lenCm: 170.5, winNum: "1" },
+        { lenCm: 170.5, winNum: "1" },
+        { lenCm: 170.5, winNum: "1" },
+        { lenCm: 120.5, winNum: "2" },
+        { lenCm: 120.5, winNum: "2" },
+      ],
+      600,
+      0.3
+    );
+    assert.equal(plan.totalBars, 2, "6 قطع بأطوال 170.5 و120.5 يجب أن تُوزّع على قضيبين 6م");
+    assert.ok(plan.wastePct >= 0 && plan.wastePct < 40);
+
+    const acc = calculateAccessories(s, res, DEFAULT_ACCESSORY_RATES);
+    const rollers = acc.find((x) => x.id === "rollers");
+    assert.ok(rollers && rollers.qty === 5 * DEFAULT_ACCESSORY_RATES.rollersPerWin);
+  });
+
+  await run("7. توليد ملف ملصقات الشبابيك (Labels PDF) مع الشعار وبدونه", async () => {
+    const specs = [
+      { num: "1", name: "صالة", dim: "200 × 140", qty: 2, dir: "سحاب", color: "أسود مطفي", glass: "دبل عاكس", note: "" },
+      { num: "2", name: "غرف نوم", dim: "150 × 120", qty: 3, dir: "سحاب", color: "أسود مطفي", glass: "دبل شفاف", note: "" },
+    ];
+    const branded = await buildLabelsPdf(
+      { project: "شقة دابوق", type: "شباك 3 مجاري نظامي", unitLabel: "سم", date: "30/12/2026", specs, ownerName: "ورشة النخبة", hidePlatformBranding: false },
+      loadFont
+    );
+    const bytes = new Uint8Array(await branded.arrayBuffer());
+    assert.ok(bytes.length > 1000);
+    assert.equal(new TextDecoder().decode(bytes.slice(0, 5)), "%PDF-");
+  });
+
+  console.log(`\nاكتملت اختبارات ميزات الـ CRO والتبويب الرابع بنجاح (${passed}/${passed}).`);
 }
 
 void runTests().catch((err) => {

@@ -109,6 +109,8 @@ import appIconUrl from "./assets/app-icon.png";
 import { OfflineIndicator, PWAInstallButton } from "./components/PWAInstallButton";
 import Splash from "./components/Splash";
 import { TutorialVideoModal } from "./components/TutorialVideoModal";
+import { LandingScreen } from "./components/LandingScreen";
+import { ShubbakiLogo } from "./components/ShubbakiLogo";
 import {
   AR_DIGITS,
   BASE_REL,
@@ -162,6 +164,8 @@ import type { XlsxSettingsConfig } from "./export/xlsx";
 import { parseImportedWorkbook, readXlsxSheets } from "./export/xlsxImport";
 import type { ParsedWorkbook } from "./export/xlsxImport";
 import { buildCustomerQuotePdf, buildPdf } from "./export/pdf";
+import { buildLabelsPdf } from "./export/labelsPdf";
+import Step4Workspace, { DEFAULT_PRICING, buildStep4ExportData } from "./components/Step4Workspace";
 import { TermsModal } from "./components/TermsModal";
 import type {
   AppState,
@@ -311,6 +315,10 @@ function hydrateState(rawObj: unknown): AppState {
           W: String(r.W == null ? "" : r.W).slice(0, 20),
           p: (["L", "W", "B"].includes(String(r.p)) ? String(r.p) : "") as PendingMode,
           q: String(r.q == null ? "" : r.q).replace(/[^0-9]/g, "").slice(0, 4),
+          ...(typeof r.dir === "string" && r.dir.trim() ? { dir: clean(r.dir).slice(0, 40) } : {}),
+          ...(typeof r.color === "string" && r.color.trim() ? { color: clean(r.color).slice(0, 40) } : {}),
+          ...(typeof r.glass === "string" && r.glass.trim() ? { glass: clean(r.glass).slice(0, 40) } : {}),
+          ...(typeof r.note === "string" && r.note.trim() ? { note: clean(r.note).slice(0, 120) } : {}),
         }));
       if (rr.length) s.rows = rr;
     }
@@ -334,8 +342,18 @@ function hydrateState(rawObj: unknown): AppState {
     s.cascade = o.cascade !== false;
     s.view = o.view === "table" ? "table" : "cards";
     s.layout = validLayout(o.layout) || defaultLayout();
+    if (o.pricing && typeof o.pricing === "object") {
+      const pr = o.pricing as Record<string, unknown>;
+      s.pricing = {
+        windowRate: typeof pr.windowRate === "string" ? pr.windowRate.slice(0, 20) : "",
+        glassRate: typeof pr.glassRate === "string" ? pr.glassRate.slice(0, 20) : "",
+        installCost: typeof pr.installCost === "string" ? pr.installCost.slice(0, 20) : "",
+        discountPct: typeof pr.discountPct === "string" ? pr.discountPct.slice(0, 12) : "",
+        currency: typeof pr.currency === "string" && pr.currency.trim() ? pr.currency.trim().slice(0, 8) : "د.أ",
+      };
+    }
     const svStep = Number(o.step);
-    if ([1, 2, 3, 4].includes(svStep)) s.step = svStep as StepNum;
+    if ([1, 2, 3, 4, 5].includes(svStep)) s.step = svStep as StepNum;
   }
   return s;
 }
@@ -489,6 +507,14 @@ export default function App() {
   const [adminExpiringCount, setAdminExpiringCount] = useState(0);
   const [subModalOpen, setSubModalOpen] = useState(false);
   const [guestAuthOpen, setGuestAuthOpen] = useState(false);
+  const [guestEnteredCalc, setGuestEnteredCalc] = useState<boolean>(() => {
+    try {
+      return typeof window !== "undefined" && Boolean(window.sessionStorage.getItem("shubbaki_guest_draft_v1"));
+    } catch {
+      return false;
+    }
+  });
+  const [landingOpen, setLandingOpen] = useState(false);
   const [trialPdfUsed, setTrialPdfUsed] = useState(0);
   const [adminPanelOpen, setAdminPanelOpen] = useState(false);
   const [tutorialVideoOpen, setTutorialVideoOpen] = useState(false);
@@ -515,6 +541,7 @@ export default function App() {
   const [specGlass, setSpecGlass] = useState<string>("");
   const [specNotes, setSpecNotes] = useState<string>("");
   const [specPricePerSqm, setSpecPricePerSqm] = useState<string>("");
+  const [step4CutSel, setStep4CutSel] = useState<Record<string, boolean>>({});
   const [newProjName, setNewProjName] = useState<string>("");
   const [editingProjId, setEditingProjId] = useState<string | null>(null);
   const [editingProjName, setEditingProjName] = useState<string>("");
@@ -663,19 +690,31 @@ export default function App() {
     return sum;
   }, [res.data, state.unit]);
 
+  const unifiedWindowRateRaw = state.pricing?.windowRate ?? specPricePerSqm;
+  const step4PricingPreview = useMemo(
+    () => buildStep4ExportData(state, res, cat).pricing,
+    [state, res, cat]
+  );
+
   const estimatedQuoteJod = useMemo(() => {
-    const normalized = String(specPricePerSqm || "")
+    const normalized = String(unifiedWindowRateRaw || "")
       .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
       .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
       .replace(/[٫,]/g, ".")
       .replace(/[^\d.]/g, "");
     const price = Number(normalized);
-    if (!Number.isFinite(price) || price <= 0 || totalOpeningSqM <= 0) return null;
+    const hasExtra =
+      step4PricingPreview.glassSubtotal > 0 ||
+      step4PricingPreview.installCost > 0 ||
+      step4PricingPreview.discountAmt > 0;
+    if ((!Number.isFinite(price) || price <= 0 || totalOpeningSqM <= 0) && !hasExtra) return null;
+    const winSub = Number.isFinite(price) && price > 0 ? totalOpeningSqM * price : 0;
+    const finalTotal = step4PricingPreview.grandTotal > 0 ? step4PricingPreview.grandTotal : winSub;
     return {
-      pricePerSqm: price,
-      totalJod: totalOpeningSqM * price,
+      pricePerSqm: Number.isFinite(price) && price > 0 ? price : 0,
+      totalJod: finalTotal,
     };
-  }, [specPricePerSqm, totalOpeningSqM]);
+  }, [unifiedWindowRateRaw, totalOpeningSqM, step4PricingPreview]);
 
   const serverNowMs = nowTick + serverOffsetMs;
 
@@ -723,6 +762,16 @@ export default function App() {
   const hidePdfPlatformBranding = Boolean(
     isAdminUser || (tenantAccess.state === "active" && tenant?.planId === "business")
   );
+  const isStarterPaid = Boolean(
+    !isAdminUser && tenantAccess.state === "active" && tenant?.planId === "starter"
+  );
+  const tab4LockedTools = useMemo(
+    () =>
+      isStarterPaid
+        ? { bars: true, accessories: true, labels: true }
+        : {},
+    [isStarterPaid]
+  );
 
   const formatRowsForSession = useCallback(
     (rows: WindowRow[]) =>
@@ -737,6 +786,57 @@ export default function App() {
     },
     [toast]
   );
+
+  const handleEnterDemo = useCallback(() => {
+    const demoState = createDefaultState();
+    demoState.type = "شباك 3 مجاري نظامي";
+    demoState.unit = "cm";
+    demoState.rows = [
+      {
+        n: "صالة",
+        L: "200",
+        W: "140",
+        q: "2",
+        dir: "سحاب",
+        color: "أسود مطفي",
+        glass: "دبل عاكس",
+        note: "مع منخل",
+      },
+      {
+        n: "غرف نوم",
+        L: "150",
+        W: "120",
+        q: "3",
+        dir: "سحاب",
+        color: "أسود مطفي",
+        glass: "دبل شفاف",
+      },
+    ];
+    demoState.pricing = {
+      windowRate: "85",
+      glassRate: "",
+      installCost: "50",
+      discountPct: "",
+      currency: "د.أ",
+    };
+    demoState.step = 4;
+    setPjName("شقة دابوق — مثال جاهز");
+    setSpecColor("أسود مطفي");
+    setSpecGlass("دبل عاكس");
+    setSpecNotes("مثال تجريبي: 5 شبابيك (صالة 2 + غرف نوم 3)");
+    setSpecPricePerSqm("85");
+    setState(demoState);
+    try {
+      localStorage.setItem(WELCOME_KEY, "1");
+    } catch {
+      // ignore
+    }
+    setWelOpen(false);
+    setGuestEnteredCalc(true);
+    setLandingOpen(false);
+    setGuestAuthOpen(false);
+    toast("تم تحميل مثال شقة جاهز (5 شبابيك · 12.54 م²) — راجع جدول القص أو انتقل للتبويب الرابع", 4800);
+  }, [toast]);
 
   // مزامنة توقيت الخادم الموثوق عند التشغيل وتحديث المؤقت كل دقيقة لإقفال التجربة المنتهية تلقائياً
   useEffect(() => {
@@ -1332,9 +1432,9 @@ export default function App() {
     state.step,
   ]);
 
-  // Show welcome modal on first visit after Splash closes
+  // Show welcome modal on first visit after Splash closes (signed-in users who bypass LandingScreen)
   useEffect(() => {
-    if (showSplash) return;
+    if (showSplash || !authUser) return;
     try {
       if (!localStorage.getItem(WELCOME_KEY)) {
         setWelOpen(true);
@@ -1342,7 +1442,7 @@ export default function App() {
     } catch {
       // ignore
     }
-  }, [showSplash]);
+  }, [showSplash, authUser]);
 
   // Sync rename input when opening relFor
   useEffect(() => {
@@ -3557,19 +3657,31 @@ export default function App() {
           lineTotalJod,
         };
       });
+      const s4Data = buildStep4ExportData(state, res, cat);
+      const sp = s4Data.pricing;
+      const unifiedRate = sp.windowRate > 0 ? sp.windowRate : (estimatedQuoteJod?.pricePerSqm || 0);
+      const totalQuote = sp.grandTotal > 0 ? sp.grandTotal : (estimatedQuoteJod ? estimatedQuoteJod.totalJod : null);
       const blob = await buildCustomerQuotePdf({
         project: pjName,
         type: res.type,
         unit: UFULL[state.unit],
         date: dstr(),
-        color: specColor.trim() || undefined,
-        glass: specGlass.trim() || undefined,
+        color: specColor.trim() || [...new Set(s4Data.specs.map((x) => x.color).filter(Boolean))].join(" / ") || undefined,
+        glass: specGlass.trim() || [...new Set(s4Data.specs.map((x) => x.glass).filter(Boolean))].join(" / ") || undefined,
         notes: specNotes.trim() || undefined,
-        pricePerSqm: estimatedQuoteJod ? estimatedQuoteJod.pricePerSqm : null,
-        totalAreaSqM: totalOpeningSqM,
+        pricePerSqm: unifiedRate > 0 ? unifiedRate : null,
+        totalAreaSqM: sp.windowAreaSqM > 0 ? sp.windowAreaSqM : totalOpeningSqM,
         totalWindowsCount: res.data.length,
         totalPiecesCount: res.hasQ ? res.qtotal : res.data.length,
-        totalJod: estimatedQuoteJod ? estimatedQuoteJod.totalJod : null,
+        totalJod: totalQuote,
+        currency: sp.currency || "د.أ",
+        windowSubtotalJod: sp.winSubtotal > 0 ? sp.winSubtotal : (estimatedQuoteJod && unifiedRate > 0 ? totalOpeningSqM * unifiedRate : 0),
+        glassAreaSqM: sp.glassAreaSqM,
+        glassRate: sp.glassRate,
+        glassSubtotalJod: sp.glassSubtotal,
+        installCostJod: sp.installCost,
+        discountPct: sp.discountPct,
+        discountAmtJod: sp.discountAmt,
         rows: quoteRows,
         ownerName: (tenant?.workshopName || tenant?.displayName || authUser?.displayName || "").trim(),
         ownerPhone: (tenant?.phone || "").trim(),
@@ -3584,6 +3696,52 @@ export default function App() {
       }
     } catch {
       toast("تعذّر إنشاء عرض السعر (PDF)");
+    }
+  };
+
+  const handleExportLabelsPdf = async (mode: "save" | "share") => {
+    if (isGuest) {
+      promptGuestSignUp(
+        "سجّل مجاناً بضغطة Google لتصدير ملصقات الشبابيك PDF (حتى 3 ملفات PDF مجانية خلال التجربة)"
+      );
+      return;
+    }
+    if (!canExportPdf) {
+      toast(
+        isTrialActive && trialPdfRemaining === 0
+          ? `استنفدت الـ ${TRIAL_FREE_PDF_EXPORTS} ملفات PDF المجانية في الفترة التجريبية. فعّل الباقة الاحترافية لتصدير الملصقات بلا حدود.`
+          : "تصدير ملصقات الشبابيك (PDF) غير متاح في باقتك الحالية. قم بالترقية للباقة الاحترافية.",
+        4500
+      );
+      setSubModalOpen(true);
+      return;
+    }
+    if (!res.data.length) {
+      toast("لا توجد شبابيك لطباعة ملصقاتها");
+      return;
+    }
+    toast("جارٍ تجهيز ملصقات الشبابيك (PDF)…", 1800);
+    try {
+      const s4 = buildStep4ExportData(state, res, cat);
+      const blob = await buildLabelsPdf({
+        project: pjName,
+        type: res.type,
+        unitLabel: s4.unitLabel,
+        date: dstr(),
+        specs: s4.specs,
+        ownerName: (tenant?.workshopName || tenant?.displayName || authUser?.displayName || "").trim(),
+        ownerPhone: (tenant?.phone || "").trim(),
+        hidePlatformBranding: hidePdfPlatformBranding,
+      });
+      await saveBlob(blob, `${fnBase()}_ملصقات.pdf`, "application/pdf", mode);
+      if (!canExportFiles && isTrialActive && authUser) {
+        const used = incrementTrialPdfExportsUsed(authUser.uid);
+        setTrialPdfUsed(used);
+        const rem = Math.max(0, TRIAL_FREE_PDF_EXPORTS - used);
+        toast(`تم تصدير ملصقات PDF بنجاح — متبقي لك ${rem} من ${TRIAL_FREE_PDF_EXPORTS} ملفات PDF مجانية في التجربة`, 4200);
+      }
+    } catch {
+      toast("تعذّر إنشاء ملف الملصقات");
     }
   };
 
@@ -4473,6 +4631,39 @@ export default function App() {
     );
   }
 
+  if ((!authUser && !guestAuthOpen && !guestEnteredCalc) || landingOpen) {
+    return (
+      <>
+        {showSplash && !landingOpen && <Splash onDone={() => setShowSplash(false)} />}
+        <LandingScreen
+          onEnterBlank={() => {
+            try {
+              localStorage.setItem(WELCOME_KEY, "1");
+            } catch {
+              // ignore
+            }
+            setWelOpen(false);
+            setGuestEnteredCalc(true);
+            setLandingOpen(false);
+            setGuestAuthOpen(false);
+          }}
+          onEnterDemo={handleEnterDemo}
+          onOpenAuth={() => {
+            setLandingOpen(false);
+            setGuestAuthOpen(true);
+          }}
+          plans={plans}
+          config={platformConfig}
+          canCloseOverlay={landingOpen}
+          onCloseOverlay={() => setLandingOpen(false)}
+        />
+        <div id="toast" role="status" aria-live="polite" className={toastOn ? "on" : ""}>
+          {toastMsg}
+        </div>
+      </>
+    );
+  }
+
   if (!authUser && guestAuthOpen) {
     return (
       <>
@@ -4600,9 +4791,8 @@ export default function App() {
         <div className="top-inner">
           <div className="top-head">
             <div className="top-title">
-              <h1>
-                <img src={appIconUrl} alt="" className="app-logo" />
-                <span>شُبَّاكِي</span>
+              <h1 style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <ShubbakiLogo variant="full" size="sm" />
               </h1>
             </div>
 
@@ -4693,6 +4883,13 @@ export default function App() {
                 <button
                   type="button"
                   className="saas-pill-btn"
+                  onClick={() => setLandingOpen(true)}
+                >
+                  <span>صفحة الشرح</span>
+                </button>
+                <button
+                  type="button"
+                  className="saas-pill-btn"
                   title="شروط الاستخدام وإخلاء المسؤولية"
                   aria-label="شروط الاستخدام وإخلاء المسؤولية"
                   onClick={() => setTermsModalOpen(true)}
@@ -4742,6 +4939,13 @@ export default function App() {
                 <button
                   type="button"
                   className="saas-pill-btn"
+                  onClick={() => setLandingOpen(true)}
+                >
+                  <span>صفحة الشرح</span>
+                </button>
+                <button
+                  type="button"
+                  className="saas-pill-btn"
                   title="شروط الاستخدام وإخلاء المسؤولية"
                   aria-label="شروط الاستخدام وإخلاء المسؤولية"
                   onClick={() => setTermsModalOpen(true)}
@@ -4768,6 +4972,7 @@ export default function App() {
               { g: 1 as StepNum, num: 1, label: "النوع" },
               { g: 2 as StepNum, num: 2, label: "القياسات" },
               { g: 4 as StepNum, num: 3, label: "النتائج" },
+              { g: 5 as StepNum, num: 4, label: "التفاصيل" },
             ].map((s) => {
               const isDone = s.g < curStepTab;
               const isCur = s.g === curStepTab;
@@ -6757,9 +6962,64 @@ export default function App() {
                 <p className="lead" style={{ marginTop: 12 }}>
                   اضغط على أي رقم في البطاقات أو الجدول لنسخه فوراً.
                 </p>
+                <button
+                  type="button"
+                  className="btn p full"
+                  style={{ marginTop: 10 }}
+                  onClick={() => goToStep(5)}
+                >
+                  <span>أدوات الورشة: القضبان (6م) · الإكسسوارات · التسعير · الملصقات</span>
+                  <ArrowLeft className="ico-sm" aria-hidden="true" />
+                </button>
               </>
             )}
           </section>
+        )}
+
+        {/* ================= الخطوة 5 (تاب 4): أدوات الورشة والتفاصيل والتسعير ================= */}
+        {state.step === 5 && (
+          <Step4Workspace
+            state={state}
+            res={res}
+            cat={cat}
+            pjName={pjName}
+            cutSel={step4CutSel}
+            onChangeCutSel={setStep4CutSel}
+            onUpdateRowSpec={(rowRef, patch) => {
+              setState((prev) => ({
+                ...prev,
+                rows: prev.rows.map((r) => (r === rowRef ? { ...r, ...patch } : r)),
+              }));
+            }}
+            onApplySpecsToAll={(patch) => {
+              setState((prev) => ({
+                ...prev,
+                rows: prev.rows.map((r) =>
+                  r.L || r.W || r.p ? { ...r, ...patch } : r
+                ),
+              }));
+            }}
+            onUpdatePricing={(patch) => {
+              setState((prev) => {
+                const nextPricing = { ...DEFAULT_PRICING, ...(prev.pricing || {}), ...patch };
+                return { ...prev, pricing: nextPricing };
+              });
+              if (typeof patch.windowRate === "string") {
+                setSpecPricePerSqm(patch.windowRate);
+              }
+            }}
+            onExportLabelsPdf={handleExportLabelsPdf}
+            onExportCustomerQuote={handleExportCustomerQuotePdf}
+            onCopyText={copyText}
+            onToast={toast}
+            lockedTools={tab4LockedTools}
+            onLockedToolClick={(toolLabel) => {
+              toast(`ميزة «${toolLabel}» متاحة بدءاً من الباقة الاحترافية (25 دينار/شهرياً)`, 4200);
+              setSubModalOpen(true);
+            }}
+            ownerName={(tenant?.workshopName || tenant?.displayName || authUser?.displayName || "").trim()}
+            ownerPhone={(tenant?.phone || "").trim()}
+          />
         )}
 
         <footer
@@ -6797,6 +7057,18 @@ export default function App() {
       {/* الشريط السفلي */}
       {state.step > 1 && (
         <div id="bar">
+          {state.step === 5 && (
+            <>
+              <button type="button" className="btn back s4" onClick={() => goToStep(4)}>
+                <ArrowRight className="ico-sm" aria-hidden="true" />
+                النتائج
+              </button>
+              <button type="button" className="btn p" onClick={() => openSaveDialog()}>
+                <Save className="ico-sm" aria-hidden="true" />
+                حفظ ومشاركة
+              </button>
+            </>
+          )}
           {state.step === 4 && (
             <>
               <button type="button" className="btn back s4" onClick={() => goToStep(2)}>
@@ -7187,9 +7459,16 @@ export default function App() {
                       inputMode="decimal"
                       dir="ltr"
                       maxLength={12}
-                      placeholder="مثال: 75"
-                      value={specPricePerSqm}
-                      onChange={(e) => setSpecPricePerSqm(e.target.value)}
+                      placeholder="مثال: 85"
+                      value={state.pricing?.windowRate ?? specPricePerSqm}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setSpecPricePerSqm(val);
+                        setState((prev) => ({
+                          ...prev,
+                          pricing: { ...DEFAULT_PRICING, ...(prev.pricing || {}), windowRate: val },
+                        }));
+                      }}
                     />
                   </label>
                   <label className="svl">

@@ -13,7 +13,7 @@ import {
   ShieldCheck,
   UserPlus,
 } from "lucide-react";
-import appIconUrl from "../assets/app-icon.png";
+import { ShubbakiLogo } from "../components/ShubbakiLogo";
 import { PWAInstallButton } from "../components/PWAInstallButton";
 import { TermsModal } from "../components/TermsModal";
 import { TutorialVideoModal } from "../components/TutorialVideoModal";
@@ -171,11 +171,11 @@ export function AuthGateScreen({
     <div className="saas-gate-wrap" dir="rtl">
       <div className="saas-gate-card">
         <div className="saas-gate-brand">
-          <img src={appIconUrl} alt="شُبَّاكِي" className="saas-gate-logo" />
-          <div>
-            <h1>شُبَّاكِي</h1>
-            <p>حاسبة قياسات الشبابيك — منصة سحابية متكاملة لورش الألمنيوم</p>
-          </div>
+          <ShubbakiLogo
+            variant="full"
+            size="lg"
+            subtitle="حاسبة قياسات الشبابيك — منصة سحابية متكاملة لورش الألمنيوم"
+          />
         </div>
 
         <div className="saas-trial-highlight">

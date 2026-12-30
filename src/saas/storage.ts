@@ -134,6 +134,7 @@ export function saveScopedAppState(uid: string | null | undefined, s: AppState, 
         layout: s.layout,
         unit: s.unit,
         step: s.step,
+        pricing: s.pricing,
       })
     );
     ls.setItem(getScopedKey(RKEY, uid), JSON.stringify(s.rel || {}));
