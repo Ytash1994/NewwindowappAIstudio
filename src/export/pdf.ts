@@ -48,6 +48,14 @@ export interface CustomerQuotePdfInfo {
   totalWindowsCount: number;
   totalPiecesCount: number;
   totalJod: number | null;
+  currency?: string;
+  windowSubtotalJod?: number;
+  glassAreaSqM?: number;
+  glassRate?: number;
+  glassSubtotalJod?: number;
+  installCostJod?: number;
+  discountPct?: number;
+  discountAmtJod?: number;
   rows: CustomerQuoteRow[];
   ownerName?: string;
   ownerPhone?: string;
@@ -1174,7 +1182,37 @@ export async function buildCustomerQuotePdf(
   });
 
   // Financial Summary Card
-  const summaryH = hasPrice ? 96 : 68;
+  const curLabel = (info.currency || "د.أ").trim() || "د.أ";
+  const breakdownLines: { label: string; value: string; isDisc?: boolean }[] = [];
+  if (hasPrice && (info.windowSubtotalJod ?? 0) > 0) {
+    breakdownLines.push({
+      label: `قيمة الشبابيك (${info.pricePerSqm!.toFixed(2)} ${curLabel}/م²)`,
+      value: `${info.windowSubtotalJod!.toFixed(2)} ${curLabel}`,
+    });
+  }
+  if ((info.glassRate ?? 0) > 0 && (info.glassSubtotalJod ?? 0) > 0) {
+    breakdownLines.push({
+      label: `قيمة الزجاج (${(info.glassAreaSqM ?? 0).toFixed(2)} م² × ${info.glassRate!.toFixed(2)} ${curLabel})`,
+      value: `${info.glassSubtotalJod!.toFixed(2)} ${curLabel}`,
+    });
+  }
+  if ((info.installCostJod ?? 0) > 0) {
+    breakdownLines.push({
+      label: "التركيب والنقل والإضافات",
+      value: `${info.installCostJod!.toFixed(2)} ${curLabel}`,
+    });
+  }
+  if ((info.discountAmtJod ?? 0) > 0) {
+    breakdownLines.push({
+      label: `خصم خاص (${info.discountPct ?? 0}%)`,
+      value: `- ${info.discountAmtJod!.toFixed(2)} ${curLabel}`,
+      isDisc: true,
+    });
+  }
+  const hasAnyTotal = (info.totalJod !== null && info.totalJod > 0) || hasPrice || breakdownLines.length > 0;
+  const summaryH = hasAnyTotal
+    ? Math.max(96, 78 + Math.max(0, breakdownLines.length - 1) * 16 + 18)
+    : 68;
   const notesText = (info.notes || "").trim();
   const noteLines = notesText ? wrapTextLines(`ملاحظات وشروط التنفيذ: ${notesText}`, CONTENT_W - 24, fReg, 9.2).slice(0, 4) : [];
   const notesH = noteLines.length > 0 ? 16 + noteLines.length * 14 : 0;
@@ -1206,32 +1244,68 @@ export async function buildCustomerQuotePdf(
     H
   );
 
-  if (hasPrice && info.totalJod !== null) {
-    curPage.drawLine({
-      start: { x: M + 14, y: H - (curY + 52) },
-      end: { x: W - M - 14, y: H - (curY + 52) },
-      thickness: 0.6,
-      color: TOTAL_BORDER,
-    });
+  if (hasAnyTotal && info.totalJod !== null) {
+    let lineY = curY + 56;
+    if (breakdownLines.length > 0) {
+      curPage.drawLine({
+        start: { x: M + 14, y: H - (curY + 49) },
+        end: { x: W - M - 14, y: H - (curY + 49) },
+        thickness: 0.6,
+        color: TOTAL_BORDER,
+      });
+      for (const bl of breakdownLines) {
+        drawTextVisual(curPage, bl.label, W - M - 14, lineY + 4, "right", fReg, 9.5, bl.isDisc ? hexToRgb("#b45309") : MUTED, H);
+        drawTextVisual(curPage, bl.value, M + 14, lineY + 4, "left", fBold, 9.5, bl.isDisc ? hexToRgb("#b45309") : INK, H);
+        lineY += 16;
+      }
+      curPage.drawLine({
+        start: { x: M + 14, y: H - (lineY - 2) },
+        end: { x: W - M - 14, y: H - (lineY - 2) },
+        thickness: 0.8,
+        color: TOTAL_BORDER,
+      });
+      lineY += 14;
+    } else {
+      curPage.drawLine({
+        start: { x: M + 14, y: H - (curY + 52) },
+        end: { x: W - M - 14, y: H - (curY + 52) },
+        thickness: 0.6,
+        color: TOTAL_BORDER,
+      });
+      lineY = curY + 72;
+      if (hasPrice) {
+        drawTextVisual(
+          curPage,
+          `سعر المتر المربع: ${info.pricePerSqm!.toFixed(2)} ${curLabel}`,
+          W - M - 14,
+          lineY,
+          "right",
+          fReg,
+          10,
+          MUTED,
+          H
+        );
+      }
+    }
     drawTextVisual(
       curPage,
-      `سعر المتر المربع: ${info.pricePerSqm!.toFixed(2)} د.أ`,
+      "القيمة الإجمالية النهائية:",
       W - M - 14,
-      curY + 72,
+      lineY,
       "right",
-      fReg,
-      10,
-      MUTED,
+      fBold,
+      11,
+      TOTAL_TX,
       H
     );
     drawTextVisual(
       curPage,
-      `القيمة الإجمالية التقديرية: ${info.totalJod.toFixed(2)} دينار أردني`,
+      `${info.totalJod.toFixed(2)} ${curLabel}`,
       M + 14,
-      curY + 72,
+      lineY,
       "left",
       fBold,
-      12.5,
+      13,
       TOTAL_TX,
       H
     );

@@ -1,7 +1,5 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { PlayCircle, X } from "lucide-react";
-
-export const TUTORIAL_VIDEO_URL = "/assets/aistudio/window-calc-tour-with-calm-music_899b70dd.mp4";
 
 interface TutorialVideoModalProps {
   open: boolean;
@@ -9,67 +7,96 @@ interface TutorialVideoModalProps {
 }
 
 export function TutorialVideoModal({ open, onClose }: TutorialVideoModalProps) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [ratio, setRatio] = useState<"16x9" | "9x16">(() =>
+    typeof window !== "undefined" && window.innerWidth < 768 ? "9x16" : "16x9"
+  );
+
   useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    if (!open && videoRef.current) {
+      videoRef.current.pause();
+    }
+  }, [open]);
 
   if (!open) return null;
 
+  const videoSrc =
+    ratio === "9x16" ? "/assets/shubbaki-tour-9x16.mp4" : "/assets/shubbaki-tour-16x9.mp4";
+
   return (
     <div
-      className="pop-modal"
+      className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/80 p-3 backdrop-blur-sm"
+      role="dialog"
+      aria-modal="true"
+      aria-label="فيديو شرح تطبيق شُبّاكي"
       dir="rtl"
       onClick={onClose}
-      role="presentation"
     >
       <div
-        className="wbox max-w-[440px] w-[94vw] p-4 sm:p-5"
-        role="dialog"
-        aria-modal="true"
-        aria-label="فيديو شرح التطبيق"
+        className={`relative w-full overflow-hidden rounded-2xl border border-slate-700 bg-[#0f1626] p-4 shadow-2xl ${
+          ratio === "16x9" ? "max-w-3xl" : "max-w-sm"
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between gap-2 mb-3">
-          <div className="flex items-center gap-2 min-w-0">
-            <PlayCircle className="ico text-[var(--pri)] shrink-0" aria-hidden="true" />
-            <div className="min-w-0">
-              <h2 className="m-0 text-base font-bold leading-tight">فيديو الشرح السريع</h2>
-              <p className="m-0 text-xs opacity-75">جولة كاملة في التطبيق (دقيقة واحدة)</p>
-            </div>
-          </div>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="m-0 flex items-center gap-2 text-base font-bold text-white">
+            <PlayCircle className="h-5 w-5 text-amber-400" aria-hidden="true" />
+            <span>جولة سريعة في تطبيق شُبّاكي</span>
+          </h3>
           <button
             type="button"
-            className="thm shrink-0"
             onClick={onClose}
-            aria-label="إغلاق فيديو الشرح"
-            title="إغلاق"
+            aria-label="إغلاق الفيديو"
+            className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl border border-slate-700 bg-slate-800 text-slate-200 transition hover:bg-slate-700"
           >
-            <X className="ico-sm" aria-hidden="true" />
+            <X className="h-5 w-5" aria-hidden="true" />
           </button>
         </div>
 
-        <div className="w-full flex justify-center rounded-xl overflow-hidden bg-black/90 border border-white/10">
+        <div className="mb-3 flex justify-center">
+          <div className="sbk-ratio-tabs" role="tablist" aria-label="قياس الفيديو">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={ratio === "16x9"}
+              className={ratio === "16x9" ? "on" : ""}
+              onClick={() => setRatio("16x9")}
+            >
+              أفقي 16:9
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={ratio === "9x16"}
+              className={ratio === "9x16" ? "on" : ""}
+              onClick={() => setRatio("9x16")}
+            >
+              عمودي 9:16
+            </button>
+          </div>
+        </div>
+
+        <div className="overflow-hidden rounded-xl border border-slate-700/80 bg-black">
           <video
-            src={TUTORIAL_VIDEO_URL}
+            key={videoSrc}
+            ref={videoRef}
+            src={videoSrc}
             controls
+            autoPlay
             playsInline
             preload="metadata"
-            className="w-full max-h-[68vh] object-contain"
+            poster="/og-shubbaki.jpg"
+            className={`mx-auto w-full bg-black object-contain ${
+              ratio === "9x16" ? "max-h-[70vh] aspect-[9/16]" : "max-h-[70vh] aspect-video"
+            }`}
           >
             متصفحك لا يدعم تشغيل الفيديو.
           </video>
         </div>
 
-        <div className="mt-3 flex justify-end">
-          <button type="button" className="btn sm p w-full" onClick={onClose}>
-            إغلاق
-          </button>
-        </div>
+        <p className="mt-2.5 mb-0 text-center text-xs text-slate-400">
+          شرح حيّ بمثال واقعي (شقة دابوق — 5 شبابيك) يوضح جدول القص والتبويب الرابع وتصدير PDF
+        </p>
       </div>
     </div>
   );

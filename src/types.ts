@@ -2,7 +2,7 @@ export type UnitCode = "m" | "cm" | "mm";
 export type RoundDir = "n" | "d" | "u";
 export type ViewMode = "cards" | "table";
 export type PendingMode = "" | "L" | "W" | "B";
-export type StepNum = 1 | 2 | 3 | 4;
+export type StepNum = 1 | 2 | 3 | 4 | 5;
 
 export interface WindowRow {
   n: string;
@@ -10,6 +10,18 @@ export interface WindowRow {
   W: string;
   p?: PendingMode;
   q?: string;
+  dir?: string;
+  color?: string;
+  glass?: string;
+  note?: string;
+}
+
+export interface PricingConfig {
+  windowRate: string;
+  glassRate: string;
+  installCost: string;
+  discountPct: string;
+  currency: string;
 }
 
 export interface RelConfig {
@@ -64,6 +76,7 @@ export interface AppState {
   view: ViewMode;
   unit: UnitCode;
   step: StepNum;
+  pricing?: PricingConfig;
 }
 
 export interface SavedProject {
@@ -142,4 +155,61 @@ export interface BuildResult {
   type: string;
   adj: string;
   cascade: boolean;
+}
+
+export interface Step4SpecRow {
+  num: string;
+  name: string;
+  dim: string;
+  qty: number;
+  dir: string;
+  color: string;
+  glass: string;
+  note: string;
+}
+
+export interface Step4CutItem {
+  valueStr: string;
+  qty: number;
+  winNums: string[];
+}
+
+export interface Step4CutGroup {
+  label: string;
+  items: Step4CutItem[];
+}
+
+export interface Step4GlassCutItem {
+  gStr: string;
+  hStr: string;
+  glassType: string;
+  qty: number;
+  areaSqM: number;
+  winNums: string[];
+}
+
+export interface Step4PricingExport {
+  currency: string;
+  windowAreaSqM: number;
+  glassAreaSqM: number;
+  windowRate: number;
+  glassRate: number;
+  winSubtotal: number;
+  glassSubtotal: number;
+  installCost: number;
+  discountPct: number;
+  discountAmt: number;
+  grandTotal: number;
+  perWindow: number;
+  totalWindows: number;
+}
+
+export interface Step4ExportData {
+  unitLabel: string;
+  specs: Step4SpecRow[];
+  hasAnySpec: boolean;
+  glassList: Step4GlassCutItem[];
+  profileGroups: Step4CutGroup[];
+  pricing: Step4PricingExport;
+  hidePricing?: boolean;
 }
